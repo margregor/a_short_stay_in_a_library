@@ -32,6 +32,7 @@ use crate::world::{
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_cli_spawn() -> SpawnPreset {
     let mut args = std::env::args().skip(1);
     let mut preset = SpawnPreset::default();
@@ -81,6 +82,16 @@ fn parse_cli_spawn() -> SpawnPreset {
     preset
 }
 
+#[cfg(target_arch = "wasm32")]
+fn parse_cli_spawn() -> SpawnPreset {
+    web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .and_then(|search| web_sys::UrlSearchParams::new_with_str(&search).ok())
+        .and_then(|params| params.get("spawn"))
+        .and_then(|val| SpawnPreset::parse(&val).ok())
+        .unwrap_or_default()
+}
+
 fn main() {
     let spawn_preset = parse_cli_spawn();
     let user_settings = UserSettings::load();
@@ -113,19 +124,28 @@ fn main() {
         )
     });
 
-    App::new()
-        .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "A Short Stay in a Library".to_string(),
-                    resolution: (1280.0_f32, 800.0_f32).into(),
-                    present_mode: bevy::window::PresentMode::AutoVsync,
-                    ..default()
-                }),
+    let default_plugins = DefaultPlugins
+        .set(bevy::asset::AssetPlugin {
+            meta_check: bevy::asset::AssetMetaCheck::Never,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "A Short Stay in a Library".to_string(),
+                resolution: (1280.0_f32, 800.0_f32).into(),
+                present_mode: bevy::window::PresentMode::AutoVsync,
+                canvas: Some("#bevy-canvas".to_string()),
+                fit_canvas_to_parent: true,
+                prevent_default_event_handling: true,
                 ..default()
             }),
-            FrameTimeDiagnosticsPlugin::default(),
-        ))
+            ..default()
+        });
+    #[cfg(target_arch = "wasm32")]
+    let default_plugins = default_plugins.disable::<bevy::audio::AudioPlugin>();
+
+    App::new()
+        .add_plugins((default_plugins, FrameTimeDiagnosticsPlugin::default()))
         .init_state::<GameMode>()
         .insert_resource(ClearColor(Color::srgb(0.85, 0.80, 0.72)))
         .insert_resource(spawn_preset)
@@ -154,6 +174,7 @@ fn main() {
             seed: generate_random_seed(),
             has_existing_save: has_existing,
             existing_summary,
+            listening_for: None,
             dirty: true,
         })
         .insert_resource(BookReaderState::default())
@@ -201,9 +222,9 @@ mod tests {
     };
     use crate::coord::{LibraryAxis, AXIS_LIMBS};
     use crate::save::{
-        compute_bed_wake_time, get_daylight_factor, is_library_dark, next_morning_time,
-        SavedPosition, SpawnCorridor, SpawnPreset, SpawnVertical, SECONDS_PER_DAY,
-        STATIC_SAVE_FILE_BYTES,
+        compute_bed_wake_time, crossed_dawn_reset, get_daylight_factor, is_library_dark,
+        next_morning_time, SavedPosition, SpawnCorridor, SpawnPreset, SpawnVertical,
+        MORNING_SECONDS, SECONDS_PER_DAY, STATIC_SAVE_FILE_BYTES,
     };
     use crate::story::{export_life_story_text, verify_life_story};
     use crate::word_scanner::scan_accidental_words;
@@ -434,6 +455,27 @@ mod tests {
         let after_death = next_morning_time();
         assert_eq!(get_daylight_factor(after_death), 1.0);
         assert!((0.0..SECONDS_PER_DAY).contains(&after_death));
+
+        // 06:30 dawn blackout triggers once when crossing MORNING_SECONDS and never re-triggers
+        assert!(crossed_dawn_reset(
+            MORNING_SECONDS - 0.05,
+            MORNING_SECONDS + 0.02
+        ));
+        assert!(!crossed_dawn_reset(
+            MORNING_SECONDS,
+            MORNING_SECONDS + 0.05
+        ));
+        assert!(!crossed_dawn_reset(
+            SECONDS_PER_DAY - 0.05,
+            SECONDS_PER_DAY + 0.05
+        ));
+
+        // Daily reset clears active falling books so they cannot be caught after dying/resetting
+        let mut pool = FallingBookPool::default();
+        pool.toss_book(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY);
+        assert!(pool.slots.iter().any(|s| s.active));
+        pool.clear();
+        assert!(pool.slots.iter().all(|s| !s.active));
     }
 
     #[test]

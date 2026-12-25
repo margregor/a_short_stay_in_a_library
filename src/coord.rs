@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 ///   AND 2^64 / CHUNK_SIZE=4 (seamless chunk indexing across wrap).
 /// - Fixed static size: 398,361 bytes (~389 KB) per axis — never grows, never overflows.
 pub const AXIS_LIMBS: usize = 49_795;
+#[cfg(not(target_arch = "wasm32"))]
 pub const AXIS_BYTE_LEN: usize = AXIS_LIMBS * 8 + 1;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -303,6 +304,7 @@ impl LibraryAxis {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write_bytes<W: Write>(&self, w: &mut W) -> io::Result<()> {
         for &limb in self.limbs.iter() {
             w.write_all(&limb.to_le_bytes())?;
@@ -311,6 +313,7 @@ impl LibraryAxis {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_bytes<R: Read>(r: &mut R) -> io::Result<Self> {
         let mut raw = vec![0u64; AXIS_LIMBS];
         let mut buf = [0u8; 8];
@@ -321,6 +324,56 @@ impl LibraryAxis {
         let mut top_buf = [0u8; 1];
         r.read_exact(&mut top_buf)?;
         let top_mod5 = top_buf[0] % 5;
+        let boxed: Box<[u64; AXIS_LIMBS]> = raw.into_boxed_slice().try_into().unwrap();
+        let mod5 = compute_mod5(&boxed, top_mod5);
+        Ok(Self {
+            limbs: boxed,
+            top_mod5,
+            mod5,
+        })
+    }
+
+    /// Compact run-length encoding for browser localStorage persistence (keeps typical saves <2 KB).
+    #[cfg(target_arch = "wasm32")]
+    pub fn write_rle_bytes<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        w.write_all(&[self.top_mod5])?;
+        let mut i = 0usize;
+        while i < AXIS_LIMBS {
+            let val = self.limbs[i];
+            let mut run = 1u32;
+            while i + (run as usize) < AXIS_LIMBS && self.limbs[i + (run as usize)] == val {
+                run += 1;
+            }
+            w.write_all(&run.to_le_bytes())?;
+            w.write_all(&val.to_le_bytes())?;
+            i += run as usize;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn read_rle_bytes<R: Read>(r: &mut R) -> io::Result<Self> {
+        let mut top_buf = [0u8; 1];
+        r.read_exact(&mut top_buf)?;
+        let top_mod5 = top_buf[0] % 5;
+
+        let mut raw = vec![0u64; AXIS_LIMBS];
+        let mut idx = 0usize;
+        let mut run_b = [0u8; 4];
+        let mut val_b = [0u8; 8];
+        while idx < AXIS_LIMBS {
+            r.read_exact(&mut run_b)?;
+            r.read_exact(&mut val_b)?;
+            let run = u32::from_le_bytes(run_b) as usize;
+            let val = u64::from_le_bytes(val_b);
+            if run == 0 || idx + run > AXIS_LIMBS {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad RLE run"));
+            }
+            for k in 0..run {
+                raw[idx + k] = val;
+            }
+            idx += run;
+        }
         let boxed: Box<[u64; AXIS_LIMBS]> = raw.into_boxed_slice().try_into().unwrap();
         let mod5 = compute_mod5(&boxed, top_mod5);
         Ok(Self {

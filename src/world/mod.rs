@@ -9,8 +9,8 @@ use crate::constants::{
 };
 use crate::coord::LibraryAxis;
 use crate::save::{
-    compute_bed_wake_time, get_daylight_factor, next_morning_time, save_to_disk_async, SatchelBook,
-    SaveData, MAX_SATCHEL_SIZE, SECONDS_PER_DAY,
+    compute_bed_wake_time, crossed_dawn_reset, get_daylight_factor, next_morning_time,
+    save_to_disk_async, SatchelBook, SaveData, MAX_SATCHEL_SIZE, MORNING_SECONDS, SECONDS_PER_DAY,
 };
 use crate::settings::UserSettings;
 use crate::world::chunk_mesh::{
@@ -19,10 +19,14 @@ use crate::world::chunk_mesh::{
 };
 use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::tasks::{block_on, futures_lite::future::poll_once, AsyncComputeTaskPool, Task};
-use bevy::window::{CursorGrabMode, Monitor, PrimaryMonitor, PrimaryWindow, WindowFocused};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::window::{Monitor, PrimaryMonitor};
+use bevy::window::{CursorGrabMode, PrimaryWindow, WindowFocused};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 /// Real-time 1:1 clock (1 simulated second per 1 real second).
@@ -314,6 +318,7 @@ pub struct PendingFadeAction {
 pub enum FadeAction {
     BedSleep,
     FatalFallRespawn,
+    DawnReset,
 }
 
 /// Strictly static-size player state covering the full 29^1,312,000 Library (3,186,880 bits/axis).
@@ -603,9 +608,13 @@ pub struct ChunkManager {
     pub slots: Vec<ChunkGridSlot>,
     pub empty_mesh: Option<Handle<Mesh>>,
     pub templates: HashMap<TemplateKey, ChunkMeshHandles>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub pending_templates: HashMap<TemplateKey, Task<BuiltChunkData>>,
+    #[cfg(target_arch = "wasm32")]
+    pub queued_templates: Vec<TemplateKey>,
     /// Only Lod0 chunks containing examined or missing books need custom meshes (bounded to nearby Lod0!).
     pub custom_cache: HashMap<(u64, u64), (u64, ChunkMeshHandles)>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub pending_custom: HashMap<(u64, u64), (u64, Task<BuiltChunkData>)>,
     pub custom_revision: u64,
 }
@@ -613,6 +622,7 @@ pub struct ChunkManager {
 impl ChunkManager {
     pub fn clear_all(&mut self, _commands: &mut Commands) {
         self.custom_cache.clear();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pending_custom.clear();
         self.custom_revision = self.custom_revision.wrapping_add(1);
     }
@@ -620,12 +630,14 @@ impl ChunkManager {
     pub fn mark_book_chunk_dirty(&mut self, floor: &LibraryAxis, gallery: &LibraryAxis) {
         let key = (floor.chunk_low64(), gallery.chunk_low64());
         self.custom_cache.remove(&key);
+        #[cfg(not(target_arch = "wasm32"))]
         self.pending_custom.remove(&key);
         self.custom_revision = self.custom_revision.wrapping_add(1);
     }
 
     pub fn mark_all_lod0_dirty(&mut self) {
         self.custom_cache.clear();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pending_custom.clear();
         self.custom_revision = self.custom_revision.wrapping_add(1);
     }
@@ -703,6 +715,12 @@ pub fn setup_world_scene(
     placeholder.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 3]);
     placeholder.insert_indices(bevy::render::mesh::Indices::U32(vec![0, 0, 0]));
     let empty_mesh = meshes.add(placeholder);
+    // Explicit full-chunk bounding box so Bevy frustum culling never uses empty_mesh's (0,0,0) Aabb
+    // after swapping shared GPU template Mesh3d handles!
+    let chunk_aabb = bevy::render::primitives::Aabb::from_min_max(
+        Vec3::new(-30.0, -0.5, -6.0),
+        Vec3::new(30.0, 17.5, 36.0),
+    );
     chunk_mgr.empty_mesh = Some(empty_mesh.clone());
     chunk_mgr.slots.clear();
     for df in -CHUNK_RADIUS_Y..=CHUNK_RADIUS_Y {
@@ -723,6 +741,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(matte.clone()),
+                            chunk_aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -730,6 +749,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(metal.clone()),
+                            chunk_aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -737,6 +757,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(books.clone()),
+                            chunk_aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -744,6 +765,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(overhead_bulbs.clone()),
+                            chunk_aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -752,6 +774,7 @@ pub fn setup_world_scene(
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(warm_glow.clone()),
                             Visibility::Hidden,
+                            chunk_aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -771,8 +794,7 @@ pub fn setup_world_scene(
         }
     }
 
-    // Pre-warm all 11 core interior GPU templates + bottom Lod2 off-thread immediately at startup
-    let pool = AsyncComputeTaskPool::get();
+    // Pre-warm all 11 core interior GPU templates + bottom Lod2 immediately at startup
     let interior = ChunkBounds::default();
     let mut prewarm_keys = Vec::with_capacity(12);
     prewarm_keys.push(TemplateKey::canonical(0, ChunkLod::Lod2, interior));
@@ -788,11 +810,19 @@ pub fn setup_world_scene(
         prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod1, interior));
         prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod0, interior));
     }
-    for tk in prewarm_keys {
-        let task = pool.spawn(async move {
-            build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[])
-        });
-        chunk_mgr.pending_templates.insert(tk, task);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = AsyncComputeTaskPool::get();
+        for tk in prewarm_keys {
+            let task = pool.spawn(async move {
+                build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[])
+            });
+            chunk_mgr.pending_templates.insert(tk, task);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        chunk_mgr.queued_templates.extend(prewarm_keys);
     }
 
     // Reusable live 3D analog clock hand assemblies (one for West Wing, one for East Wing)
@@ -998,14 +1028,36 @@ pub fn setup_world_scene(
 pub struct CursorReleaseState {
     pub released_by_os: bool,
     pub just_relocked: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub was_pointer_locked: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn request_web_pointer_lock() {
+    use wasm_bindgen::JsCast;
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        if let Some(canvas) = doc.get_element_by_id("bevy-canvas") {
+            if let Ok(html) = canvas.clone().dyn_into::<web_sys::HtmlElement>() {
+                let _ = html.focus();
+            }
+            if doc.pointer_lock_element().is_none() {
+                canvas.request_pointer_lock();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_web_pointer_lock() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource)]
 pub struct FramePacer {
     pub target_fps: f64,
     pub next_frame_deadline: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for FramePacer {
     fn default() -> Self {
         Self {
@@ -1015,6 +1067,11 @@ impl Default for FramePacer {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[derive(Resource, Default)]
+pub struct FramePacer;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn update_refresh_rate_cap_system(
     mut pacer: ResMut<FramePacer>,
     primary_monitors: Query<&Monitor, With<PrimaryMonitor>>,
@@ -1036,6 +1093,10 @@ pub fn update_refresh_rate_cap_system(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn update_refresh_rate_cap_system() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn frame_pacer_system(mut pacer: ResMut<FramePacer>) {
     let frame_duration = Duration::from_secs_f64(1.0 / pacer.target_fps.max(24.0));
     let now = Instant::now();
@@ -1055,6 +1116,10 @@ pub fn frame_pacer_system(mut pacer: ResMut<FramePacer>) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn frame_pacer_system() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sync_cursor_grab_system(
     mode: Res<State<GameMode>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -1102,6 +1167,90 @@ pub fn sync_cursor_grab_system(
     {
         window.cursor_options.grab_mode = CursorGrabMode::None;
         window.cursor_options.visible = true;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn sync_cursor_grab_system(
+    mode: Res<State<GameMode>>,
+    mut focus_events: EventReader<WindowFocused>,
+    mut cursor_state: ResMut<CursorReleaseState>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    use std::cell::Cell;
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+
+    thread_local! {
+        static WANTS_POINTER_LOCK: Cell<bool> = const { Cell::new(false) };
+        static LOCK_LISTENER_ATTACHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    for _ in focus_events.read() {}
+
+    let Ok(mut window) = windows.get_single_mut() else {
+        return;
+    };
+
+    cursor_state.just_relocked = false;
+
+    let doc = web_sys::window().and_then(|w| w.document());
+    if !LOCK_LISTENER_ATTACHED.with(|c| c.get()) {
+        if let Some(canvas) = doc.as_ref().and_then(|d| d.get_element_by_id("bevy-canvas")) {
+            // Must listen to "pointerdown" (not "mousedown"): winit calls preventDefault() on
+            // pointerdown when prevent_default_event_handling is true, which suppresses mousedown!
+            let cb = Closure::<dyn FnMut()>::new(|| {
+                if WANTS_POINTER_LOCK.with(|c| c.get()) {
+                    request_web_pointer_lock();
+                }
+            });
+            let _ =
+                canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
+            cb.forget();
+            LOCK_LISTENER_ATTACHED.with(|c| c.set(true));
+        }
+    }
+
+    let pointer_locked = doc
+        .as_ref()
+        .and_then(|d| d.pointer_lock_element())
+        .is_some();
+
+    // Keep winit's grab_mode at None on wasm32 so winit never fights our direct pointer-lock
+    // calls with duplicate requestPointerLock()/exitPointerLock() calls inside rAF.
+    if window.cursor_options.grab_mode != CursorGrabMode::None {
+        window.cursor_options.grab_mode = CursorGrabMode::None;
+    }
+
+    if *mode.get() == GameMode::Playing {
+        WANTS_POINTER_LOCK.with(|c| c.set(true));
+        if pointer_locked {
+            if !cursor_state.was_pointer_locked {
+                cursor_state.just_relocked = true;
+            }
+            cursor_state.released_by_os = false;
+            if window.cursor_options.visible {
+                window.cursor_options.visible = false;
+            }
+        } else {
+            cursor_state.released_by_os = true;
+            if !window.cursor_options.visible {
+                window.cursor_options.visible = true;
+            }
+        }
+        cursor_state.was_pointer_locked = pointer_locked;
+    } else {
+        WANTS_POINTER_LOCK.with(|c| c.set(false));
+        cursor_state.released_by_os = false;
+        cursor_state.was_pointer_locked = false;
+        if pointer_locked {
+            if let Some(d) = doc {
+                d.exit_pointer_lock();
+            }
+        }
+        if !window.cursor_options.visible {
+            window.cursor_options.visible = true;
+        }
     }
 }
 
@@ -1176,31 +1325,51 @@ pub fn stream_chunks_system(
     let center_chunk_gal_mod5 =
         ((player.gallery.mod5() as i64 - in_chunk_g).rem_euclid(5)) as u8;
 
-    // 1. Poll any finished background template builds (each built ONCE and shared forever!)
-    let mut done_templates: Vec<(TemplateKey, BuiltChunkData)> = Vec::new();
-    for (&tk, task) in chunk_mgr.pending_templates.iter_mut() {
-        if let Some(built) = block_on(poll_once(task)) {
-            done_templates.push((tk, built));
+    // 1. Poll finished background template builds (native) or build up to 2/frame (single-threaded wasm)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut done_templates: Vec<(TemplateKey, BuiltChunkData)> = Vec::new();
+        for (&tk, task) in chunk_mgr.pending_templates.iter_mut() {
+            if let Some(built) = block_on(poll_once(task)) {
+                done_templates.push((tk, built));
+            }
+        }
+        for (tk, built) in done_templates {
+            chunk_mgr.pending_templates.remove(&tk);
+            let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
+            chunk_mgr.templates.insert(tk, handles);
         }
     }
-    for (tk, built) in done_templates {
-        chunk_mgr.pending_templates.remove(&tk);
-        let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
-        chunk_mgr.templates.insert(tk, handles);
+    #[cfg(target_arch = "wasm32")]
+    {
+        for _ in 0..2 {
+            let Some(tk) = chunk_mgr.queued_templates.pop() else {
+                break;
+            };
+            if chunk_mgr.templates.contains_key(&tk) {
+                continue;
+            }
+            let built = build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[]);
+            let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
+            chunk_mgr.templates.insert(tk, handles);
+        }
     }
 
-    // 2. Poll any finished custom Lod0 chunk builds (for examined/missing books)
-    let mut done_custom: Vec<((u64, u64), u64, BuiltChunkData)> = Vec::new();
-    for (&key, (rev, task)) in chunk_mgr.pending_custom.iter_mut() {
-        if let Some(built) = block_on(poll_once(task)) {
-            done_custom.push((key, *rev, built));
+    // 2. Poll any finished custom Lod0 chunk builds (native)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut done_custom: Vec<((u64, u64), u64, BuiltChunkData)> = Vec::new();
+        for (&key, (rev, task)) in chunk_mgr.pending_custom.iter_mut() {
+            if let Some(built) = block_on(poll_once(task)) {
+                done_custom.push((key, *rev, built));
+            }
         }
-    }
-    for (key, rev, built) in done_custom {
-        chunk_mgr.pending_custom.remove(&key);
-        if rev == chunk_mgr.custom_revision {
-            let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
-            chunk_mgr.custom_cache.insert(key, (rev, handles));
+        for (key, rev, built) in done_custom {
+            chunk_mgr.pending_custom.remove(&key);
+            if rev == chunk_mgr.custom_revision {
+                let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
+                chunk_mgr.custom_cache.insert(key, (rev, handles));
+            }
         }
     }
 
@@ -1210,6 +1379,7 @@ pub fn stream_chunks_system(
         let dg = (cg.wrapping_sub(center_cg) as i64).abs();
         df <= 2 && dg <= 2
     });
+    #[cfg(not(target_arch = "wasm32"))]
     chunk_mgr.pending_custom.retain(|&(cf, cg), _| {
         let df = (cf.wrapping_sub(center_cf) as i64).abs();
         let dg = (cg.wrapping_sub(center_cg) as i64).abs();
@@ -1220,7 +1390,6 @@ pub fn stream_chunks_system(
     let floor_dist_max = player.floor.dist_from_max();
     let gal_dist_min = player.gallery.dist_from_min();
     let gal_dist_max = player.gallery.dist_from_max();
-    let pool = AsyncComputeTaskPool::get();
     let cur_rev = chunk_mgr.custom_revision;
 
     // 3. Update all 169 fixed grid slots in-place (zero spawns/despawns, zero builds during dives!)
@@ -1228,18 +1397,10 @@ pub fn stream_chunks_system(
     let mut new_custom_tasks: Vec<((u64, u64), u8, ChunkBounds, Vec<LocalExaminedBook>)> =
         Vec::new();
 
-    let ChunkManager {
-        slots,
-        templates,
-        pending_templates,
-        custom_cache,
-        pending_custom,
-        ..
-    } = &mut *chunk_mgr;
-
-    for slot in slots.iter_mut() {
-        let df = slot.df;
-        let dg = slot.dg;
+    for i in 0..chunk_mgr.slots.len() {
+        let df = chunk_mgr.slots[i].df;
+        let dg = chunk_mgr.slots[i].dg;
+        let root_ent = chunk_mgr.slots[i].root;
 
         let rel_f_start = df * CHUNK_FLOORS - in_chunk_f;
         let rel_f_end = rel_f_start + CHUNK_FLOORS - 1;
@@ -1253,13 +1414,13 @@ pub fn stream_chunks_system(
             && gal_dist_min.is_some_and(|d| rel_g_start.unsigned_abs() > d))
             || (rel_g_end > 0 && gal_dist_max.is_some_and(|d| (rel_g_end as u64) > d));
 
-        let Ok((mut root_tf, mut root_vis)) = root_q.get_mut(slot.root) else {
+        let Ok((mut root_tf, mut root_vis)) = root_q.get_mut(root_ent) else {
             continue;
         };
 
         if out_y || out_z {
             *root_vis = Visibility::Hidden;
-            slot.visual = SlotVisual::Hidden;
+            chunk_mgr.slots[i].visual = SlotVisual::Hidden;
             continue;
         }
 
@@ -1311,19 +1472,25 @@ pub fn stream_chunks_system(
                     chunk_gallery_low64: cg,
                     revision: cur_rev,
                 };
-                if slot.visual == target_vis {
+                if chunk_mgr.slots[i].visual == target_vis {
                     *root_vis = Visibility::Visible;
                     handled_custom = true;
-                } else if let Some((rev, handles)) = custom_cache.get(&(cf, cg)) {
+                } else if let Some((rev, handles)) = chunk_mgr.custom_cache.get(&(cf, cg)) {
                     if *rev == cur_rev {
-                        apply_handles_to_slot(slot, handles, &mut mesh_q);
-                        slot.visual = target_vis;
+                        apply_handles_to_slot(&chunk_mgr.slots[i], handles, &mut mesh_q);
+                        chunk_mgr.slots[i].visual = target_vis;
                         *root_vis = Visibility::Visible;
                         handled_custom = true;
                     }
                 }
-                if !handled_custom && !pending_custom.contains_key(&(cf, cg)) {
-                    new_custom_tasks.push(((cf, cg), gal_mod5, bounds, local_examined));
+                if !handled_custom {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let already_pending = chunk_mgr.pending_custom.contains_key(&(cf, cg));
+                    #[cfg(target_arch = "wasm32")]
+                    let already_pending = false;
+                    if !already_pending {
+                        new_custom_tasks.push(((cf, cg), gal_mod5, bounds, local_examined));
+                    }
                 }
             }
         }
@@ -1333,25 +1500,29 @@ pub fn stream_chunks_system(
         }
 
         // Standard template path (100% cache hit during diving!)
-        if slot.visual == SlotVisual::Template(tk) {
+        if chunk_mgr.slots[i].visual == SlotVisual::Template(tk) {
             *root_vis = Visibility::Visible;
             continue;
         }
 
-        if let Some(handles) = templates.get(&tk) {
-            apply_handles_to_slot(slot, handles, &mut mesh_q);
-            slot.visual = SlotVisual::Template(tk);
+        if let Some(handles) = chunk_mgr.templates.get(&tk) {
+            apply_handles_to_slot(&chunk_mgr.slots[i], handles, &mut mesh_q);
+            chunk_mgr.slots[i].visual = SlotVisual::Template(tk);
             *root_vis = Visibility::Visible;
         } else {
-            if !pending_templates.contains_key(&tk) && !new_template_tasks.contains(&tk) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let already_pending = chunk_mgr.pending_templates.contains_key(&tk);
+            #[cfg(target_arch = "wasm32")]
+            let already_pending = chunk_mgr.queued_templates.contains(&tk);
+            if !already_pending && !new_template_tasks.contains(&tk) {
                 new_template_tasks.push(tk);
             }
             // Fall back to cached interior template of same LOD until boundary template finishes (~1ms)
             let fallback_tk = TemplateKey::canonical(gal_mod5, lod, ChunkBounds::default());
-            if let Some(handles) = templates.get(&fallback_tk) {
-                if slot.visual != SlotVisual::Template(fallback_tk) {
-                    apply_handles_to_slot(slot, handles, &mut mesh_q);
-                    slot.visual = SlotVisual::Template(fallback_tk);
+            if let Some(handles) = chunk_mgr.templates.get(&fallback_tk) {
+                if chunk_mgr.slots[i].visual != SlotVisual::Template(fallback_tk) {
+                    apply_handles_to_slot(&chunk_mgr.slots[i], handles, &mut mesh_q);
+                    chunk_mgr.slots[i].visual = SlotVisual::Template(fallback_tk);
                 }
                 *root_vis = Visibility::Visible;
             } else {
@@ -1360,19 +1531,51 @@ pub fn stream_chunks_system(
         }
     }
 
-    for tk in new_template_tasks {
-        let task = pool.spawn(async move {
-            build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[])
-        });
-        chunk_mgr.pending_templates.insert(tk, task);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = AsyncComputeTaskPool::get();
+        for tk in new_template_tasks {
+            let task = pool.spawn(async move {
+                build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[])
+            });
+            chunk_mgr.pending_templates.insert(tk, task);
+        }
+
+        for (key, gal_mod5, bounds, local_examined) in new_custom_tasks {
+            let task = pool.spawn(async move {
+                build_chunk_data(gal_mod5, ChunkLod::Lod0, bounds, &local_examined)
+            });
+            chunk_mgr.pending_custom.insert(key, (cur_rev, task));
+        }
     }
 
-    for (key, gal_mod5, bounds, local_examined) in new_custom_tasks {
-        let task = pool.spawn(async move {
-            build_chunk_data(gal_mod5, ChunkLod::Lod0, bounds, &local_examined)
-        });
-        chunk_mgr.pending_custom.insert(key, (cur_rev, task));
+    #[cfg(target_arch = "wasm32")]
+    {
+        for tk in new_template_tasks {
+            if !chunk_mgr.queued_templates.contains(&tk) {
+                chunk_mgr.queued_templates.push(tk);
+            }
+        }
+        for (key, gal_mod5, bounds, local_examined) in new_custom_tasks {
+            let built = build_chunk_data(gal_mod5, ChunkLod::Lod0, bounds, &local_examined);
+            let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
+            chunk_mgr.custom_cache.insert(key, (cur_rev, handles));
+        }
     }
+}
+
+fn perform_daily_reset(
+    player: &mut PlayerState,
+    daily_examined: &mut DailyExaminedBooks,
+    chunk_mgr: &mut ChunkManager,
+    falling_books: &mut FallingBookPool,
+) {
+    if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
+        chunk_mgr.mark_all_lod0_dirty();
+    }
+    player.day_rel_floor = 0;
+    player.day_rel_gallery = 0;
+    falling_books.clear();
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1383,6 +1586,7 @@ pub fn day_night_and_time_system(
     mut player: ResMut<PlayerState>,
     mut daily_examined: ResMut<DailyExaminedBooks>,
     mut chunk_mgr: ResMut<ChunkManager>,
+    mut falling_books: ResMut<FallingBookPool>,
     mut fade_action: ResMut<PendingFadeAction>,
     mut clear_color: ResMut<ClearColor>,
     mut ambient: ResMut<AmbientLight>,
@@ -1405,14 +1609,12 @@ pub fn day_night_and_time_system(
     if *mode.get() == GameMode::Playing && session.fade_phase == FadePhase::None {
         let prev = session.save.time_of_day_seconds;
         let next_raw = prev + dt * SIM_SECONDS_PER_REAL_SECOND;
-        if next_raw >= SECONDS_PER_DAY {
-            if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
-                chunk_mgr.mark_all_lod0_dirty();
-            }
-            player.day_rel_floor = 0;
-            player.day_rel_gallery = 0;
-        }
         session.save.time_of_day_seconds = next_raw.rem_euclid(SECONDS_PER_DAY);
+        if crossed_dawn_reset(prev, next_raw) {
+            session.fade_is_death = false;
+            session.fade_phase = FadePhase::FadingOut;
+            fade_action.action = Some(FadeAction::DawnReset);
+        }
 
         session.autosave_timer += dt;
         if session.autosave_timer >= 20.0 {
@@ -1433,22 +1635,36 @@ pub fn day_night_and_time_system(
                             let prev = session.save.time_of_day_seconds;
                             let (new_t, _) = compute_bed_wake_time(prev);
                             session.save.time_of_day_seconds = new_t;
-                            if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
-                                chunk_mgr.mark_all_lod0_dirty();
-                            }
-                            player.day_rel_floor = 0;
-                            player.day_rel_gallery = 0;
+                            perform_daily_reset(
+                                &mut player,
+                                &mut daily_examined,
+                                &mut chunk_mgr,
+                                &mut falling_books,
+                            );
+                            sync_player_to_save(&player, &mut session.save);
+                            save_to_disk_async(session.save.clone());
+                            fade_action.hold_timer = 0.28;
+                        }
+                        FadeAction::DawnReset => {
+                            session.save.time_of_day_seconds = MORNING_SECONDS;
+                            perform_daily_reset(
+                                &mut player,
+                                &mut daily_examined,
+                                &mut chunk_mgr,
+                                &mut falling_books,
+                            );
                             sync_player_to_save(&player, &mut session.save);
                             save_to_disk_async(session.save.clone());
                             fade_action.hold_timer = 0.28;
                         }
                         FadeAction::FatalFallRespawn => {
                             session.save.time_of_day_seconds = next_morning_time();
-                            if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
-                                chunk_mgr.mark_all_lod0_dirty();
-                            }
-                            player.day_rel_floor = 0;
-                            player.day_rel_gallery = 0;
+                            perform_daily_reset(
+                                &mut player,
+                                &mut daily_examined,
+                                &mut chunk_mgr,
+                                &mut falling_books,
+                            );
                             player.pitch = 0.0;
                             if let Ok((_, mut cam_tf)) = cam_q.get_single_mut() {
                                 cam_tf.translation = Vec3::new(
@@ -1712,7 +1928,22 @@ pub fn player_movement_system(
         return;
     }
 
-    let window_focused = windows.get_single().map(|w| w.focused).unwrap_or(false);
+    let window_focused = {
+        let bevy_focused = windows.get_single().map(|w| w.focused).unwrap_or(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            bevy_focused
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let doc_focused = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.has_focus().ok())
+                .unwrap_or(bevy_focused);
+            doc_focused || !cursor_state.released_by_os
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     if *mode.get() != GameMode::Playing
         || session.fade_phase != FadePhase::None
         || !window_focused
@@ -1721,12 +1952,22 @@ pub fn player_movement_system(
         mouse_motion.clear();
         return;
     }
+    #[cfg(target_arch = "wasm32")]
+    if *mode.get() != GameMode::Playing || session.fade_phase != FadePhase::None || !window_focused
+    {
+        mouse_motion.clear();
+        return;
+    }
 
-    for ev in mouse_motion.read() {
-        player.yaw = (player.yaw - ev.delta.x * player.sensitivity).rem_euclid(TAU);
-        player.pitch -= ev.delta.y * player.sensitivity;
-        let max_pitch = std::f32::consts::FRAC_PI_2 - 0.06;
-        player.pitch = player.pitch.clamp(-max_pitch, max_pitch);
+    if cursor_state.released_by_os {
+        mouse_motion.clear();
+    } else {
+        for ev in mouse_motion.read() {
+            player.yaw = (player.yaw - ev.delta.x * player.sensitivity).rem_euclid(TAU);
+            player.pitch -= ev.delta.y * player.sensitivity;
+            let max_pitch = std::f32::consts::FRAC_PI_2 - 0.06;
+            player.pitch = player.pitch.clamp(-max_pitch, max_pitch);
+        }
     }
     if keys.pressed(KeyCode::ArrowLeft) {
         player.yaw = (player.yaw + 1.9 * dt).rem_euclid(TAU);

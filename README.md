@@ -1,4 +1,4 @@
-# A Short Stay in a Library (Rust / Bevy)
+# A Short Stay in a Library (Rust / Bevy, fully slopped)
 
 A native minimalist first-person 3D procedural Library of Babel exploration game built in **Rust + Bevy 0.15**, inspired by Steven L. Peck's *A Short Stay in Hell* (and Jorge Luis Borges's *The Library of Babel*).
 
@@ -34,6 +34,22 @@ cargo run --release -- --spawn north
 cargo run --release -- --spawn south
 cargo run --release -- --spawn bottom,north
 ```
+
+## Run in a Browser (WebAssembly)
+
+The prebuilt WebAssembly bundle is exported to `dist/`. Serve it locally with any static HTTP server (required for WebAssembly streaming & ES modules):
+
+```bash
+python -m http.server 8080 --directory dist
+```
+
+Or rebuild & serve live with Trunk:
+
+```bash
+trunk serve --release
+```
+
+Then open `http://127.0.0.1:8080` in your browser. Boundary spawn overrides also work via URL query parameter (e.g. `http://127.0.0.1:8080/?spawn=bottom` or `?spawn=top,north`). Saves & keybindings persist in browser `localStorage`, and Archive `.txt` export downloads directly to your browser.
 
 ## Tests
 

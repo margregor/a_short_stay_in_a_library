@@ -11,12 +11,14 @@ use crate::save::{
 use crate::settings::{key_to_name, ControlAction, KeyBindings, UserSettings, BINDABLE_KEYS};
 use crate::story::{export_life_story_text, generate_life_story};
 use crate::world::{
-    sync_player_to_save, ChunkManager, CursorReleaseState, DailyExaminedBooks, FadeAction,
-    FadePhase, FallingBookPool, GameMode, GameSession, HoverTarget, PendingFadeAction, PlayerState,
+    request_web_pointer_lock, sync_player_to_save, ChunkManager, CursorReleaseState,
+    DailyExaminedBooks, FadeAction, FadePhase, FallingBookPool, GameMode, GameSession, HoverTarget,
+    PendingFadeAction, PlayerState,
 };
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 
 #[derive(Resource)]
@@ -25,6 +27,7 @@ pub struct TitleInputState {
     pub seed: String,
     pub has_existing_save: bool,
     pub existing_summary: String,
+    pub listening_for: Option<ControlAction>,
     pub dirty: bool,
 }
 
@@ -355,18 +358,18 @@ pub fn gameplay_input_system(
     let pause_state = &mut modals.pause;
     match *mode.get() {
         GameMode::Playing => {
-            if session.fade_phase != FadePhase::None
-                || cursor_state.released_by_os
-                || cursor_state.just_relocked
-            {
+            if session.fade_phase != FadePhase::None {
                 return;
             }
-            // Menu is always accessible, including while falling!
+            // Menu is always accessible, including while falling or after unlocking the browser cursor!
             if keys.just_pressed(settings.keys.pause) {
                 pause_state.show_coords = false;
                 pause_state.listening_for = None;
                 pause_state.dirty = true;
                 next_mode.set(GameMode::Pause);
+                return;
+            }
+            if cursor_state.released_by_os || cursor_state.just_relocked {
                 return;
             }
 
@@ -529,6 +532,7 @@ pub fn gameplay_input_system(
         }
         GameMode::BookReader => {
             if keys.just_pressed(settings.keys.pause)
+                || keys.just_pressed(KeyCode::Escape)
                 || keys.just_pressed(settings.keys.interact)
                 || mouse.just_pressed(MouseButton::Right)
             {
@@ -602,12 +606,18 @@ pub fn gameplay_input_system(
             }
         }
         GameMode::ReturnSlot => {
-            if keys.just_pressed(settings.keys.pause) || keys.just_pressed(settings.keys.interact) {
+            if keys.just_pressed(settings.keys.pause)
+                || keys.just_pressed(KeyCode::Escape)
+                || keys.just_pressed(settings.keys.interact)
+            {
                 next_mode.set(GameMode::Playing);
             }
         }
         GameMode::Journal => {
-            if keys.just_pressed(settings.keys.pause) || keys.just_pressed(settings.keys.journal) {
+            if keys.just_pressed(settings.keys.pause)
+                || keys.just_pressed(KeyCode::Escape)
+                || keys.just_pressed(settings.keys.journal)
+            {
                 next_mode.set(GameMode::Playing);
             }
         }
@@ -628,7 +638,7 @@ pub fn gameplay_input_system(
                 }
                 return;
             }
-            if keys.just_pressed(settings.keys.pause) {
+            if keys.just_pressed(settings.keys.pause) || keys.just_pressed(KeyCode::Escape) {
                 next_mode.set(GameMode::Playing);
             }
         }
@@ -712,11 +722,30 @@ fn open_library_book(
 
 pub fn title_typing_system(
     mode: Res<State<GameMode>>,
+    keys: Res<ButtonInput<KeyCode>>,
     mut key_events: EventReader<KeyboardInput>,
+    mut settings: ResMut<UserSettings>,
     mut title_state: ResMut<TitleInputState>,
 ) {
     if *mode.get() != GameMode::Title {
         key_events.clear();
+        return;
+    }
+    if let Some(action) = title_state.listening_for {
+        key_events.clear();
+        for &(k, _) in BINDABLE_KEYS {
+            if keys.just_pressed(k) {
+                if k == KeyCode::Escape && action != ControlAction::Pause {
+                    title_state.listening_for = None;
+                } else {
+                    settings.keys.set(action, k);
+                    settings.save();
+                    title_state.listening_for = None;
+                }
+                title_state.dirty = true;
+                return;
+            }
+        }
         return;
     }
     for ev in key_events.read() {
@@ -799,7 +828,7 @@ pub fn rebuild_active_modal_system(
     match cur {
         GameMode::Title => {
             title_state.dirty = false;
-            spawn_title_modal(&mut commands, &title_state, *spawn_preset);
+            spawn_title_modal(&mut commands, &title_state, &settings, *spawn_preset);
         }
         GameMode::BookReader => {
             reader_state.dirty = false;
@@ -807,11 +836,11 @@ pub fn rebuild_active_modal_system(
         }
         GameMode::ReturnSlot => {
             slot_state.dirty = false;
-            spawn_return_slot_modal(&mut commands, &session, &slot_state);
+            spawn_return_slot_modal(&mut commands, &session, &settings, &slot_state);
         }
         GameMode::Journal => {
             journal_state.dirty = false;
-            spawn_journal_modal(&mut commands, &session, &journal_state);
+            spawn_journal_modal(&mut commands, &session, &settings, &journal_state);
         }
         GameMode::Pause => {
             pause_state.dirty = false;
@@ -827,6 +856,7 @@ pub fn rebuild_active_modal_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn modal_button_system(
     mut commands: Commands,
+    mode: Res<State<GameMode>>,
     mut q: Query<(&Interaction, &UiAction, &mut BackgroundColor), (Changed<Interaction>, With<Button>)>,
     mut next_mode: ResMut<NextState<GameMode>>,
     mut session: ResMut<GameSession>,
@@ -867,6 +897,7 @@ pub fn modal_button_system(
                     title_state.dirty = true;
                 }
                 UiAction::StartNew => {
+                    title_state.listening_for = None;
                     let seed = title_state.seed.clone();
                     let story = generate_life_story(&seed, &title_state.custom_name);
                     let engine = BabelLibraryEngine::new(seed.clone(), story, None);
@@ -883,9 +914,11 @@ pub fn modal_button_system(
                     daily_examined.reset_daily_at(&player.floor, &player.gallery);
                     chunk_mgr.clear_all(&mut commands);
                     falling_books.clear();
+                    request_web_pointer_lock();
                     next_mode.set(GameMode::Playing);
                 }
                 UiAction::ResumeSave => {
+                    title_state.listening_for = None;
                     if let Some(saved) = load_from_disk() {
                         let seed = saved.world_seed.as_str().to_string();
                         let story = generate_life_story(&seed, saved.custom_name.as_str());
@@ -900,6 +933,7 @@ pub fn modal_button_system(
                         daily_examined.reset_daily_at(&player.floor, &player.gallery);
                         chunk_mgr.clear_all(&mut commands);
                         falling_books.clear();
+                        request_web_pointer_lock();
                         next_mode.set(GameMode::Playing);
                     }
                 }
@@ -920,13 +954,14 @@ pub fn modal_button_system(
                         p.last_name.replace(' ', "_")
                     );
                     let raw = export_life_story_text(&session.engine.life_story, false);
-                    if fs::write(&filename, raw).is_ok() {
+                    if write_or_download_text(&filename, &raw) {
                         session.toast_message = Some((format!("Exported {filename}"), 4.0));
                     }
                 }
                 UiAction::CloseToPlay => {
                     sync_player_to_save(&player, &mut session.save);
                     save_to_disk_async(session.save.clone());
+                    request_web_pointer_lock();
                     next_mode.set(GameMode::Playing);
                 }
                 UiAction::SubmitSatchel(idx) => {
@@ -1036,12 +1071,19 @@ pub fn modal_button_system(
                     pause_state.dirty = true;
                 }
                 UiAction::StartRebind(action) => {
-                    pause_state.listening_for = Some(action);
-                    pause_state.dirty = true;
+                    if *mode.get() == GameMode::Title {
+                        title_state.listening_for = Some(action);
+                        title_state.dirty = true;
+                    } else {
+                        pause_state.listening_for = Some(action);
+                        pause_state.dirty = true;
+                    }
                 }
                 UiAction::ResetControls => {
                     settings.keys = KeyBindings::default();
                     settings.save();
+                    title_state.listening_for = None;
+                    title_state.dirty = true;
                     pause_state.listening_for = None;
                     pause_state.dirty = true;
                 }
@@ -1097,17 +1139,59 @@ pub fn modal_button_system(
                 UiAction::ResetToTitle | UiAction::AscensionNewLife => {
                     delete_save_file();
                     daily_examined.reset_daily_at(&player.floor, &player.gallery);
+                    falling_books.clear();
                     title_state.has_existing_save = false;
                     title_state.seed = generate_random_seed();
+                    title_state.listening_for = None;
                     title_state.dirty = true;
                     next_mode.set(GameMode::Title);
                 }
                 UiAction::AscensionContinue => {
+                    request_web_pointer_lock();
                     next_mode.set(GameMode::Playing);
                 }
             },
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_or_download_text(filename: &str, content: &str) -> bool {
+    fs::write(filename, content).is_ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_or_download_text(filename: &str, content: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Some(document) = window.document() else {
+        return false;
+    };
+    let parts = js_sys::Array::new();
+    parts.push(&wasm_bindgen::JsValue::from_str(content));
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type("text/plain;charset=utf-8");
+    let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag) else {
+        return false;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+        return false;
+    };
+    let Ok(el) = document.create_element("a") else {
+        let _ = web_sys::Url::revoke_object_url(&url);
+        return false;
+    };
+    let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() else {
+        let _ = web_sys::Url::revoke_object_url(&url);
+        return false;
+    };
+    a.set_href(&url);
+    a.set_download(filename);
+    a.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    true
 }
 
 fn button_base_color(action: &UiAction) -> Color {
@@ -1155,9 +1239,150 @@ fn spawn_btn(parent: &mut ChildBuilder, label: &str, action: UiAction, font_size
         });
 }
 
+fn spawn_controls_panel(
+    parent: &mut ChildBuilder,
+    settings: &UserSettings,
+    listening_for: Option<ControlAction>,
+) {
+    parent
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(5.0),
+                padding: UiRect::all(Val::Px(12.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(COL_CARD_BG),
+            BorderColor(COL_BORDER),
+        ))
+        .with_children(|ctrl| {
+            ctrl.spawn(Node {
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|ch| {
+                ch.spawn((
+                    Text::new("Controls (click a key to rebind)"),
+                    TextFont {
+                        font_size: 12.5,
+                        ..default()
+                    },
+                    TextColor(COL_BRASS),
+                ));
+                spawn_btn(ch, "Reset Defaults", UiAction::ResetControls, 10.5);
+            });
+
+            ctrl.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(18.0),
+                width: Val::Percent(100.0),
+                ..default()
+            })
+            .with_children(|cols| {
+                for chunk in ControlAction::ALL.chunks(5) {
+                    cols.spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(4.0),
+                        flex_grow: 1.0,
+                        ..default()
+                    })
+                    .with_children(|col| {
+                        for &action in chunk {
+                            let is_listening = listening_for == Some(action);
+                            let key_label = if is_listening {
+                                "Press key...".to_string()
+                            } else {
+                                key_to_name(settings.keys.get(action)).to_string()
+                            };
+                            col.spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            })
+                            .with_children(|r| {
+                                r.spawn((
+                                    Text::new(action.label()),
+                                    TextFont {
+                                        font_size: 11.5,
+                                        ..default()
+                                    },
+                                    TextColor(COL_INK_LIGHT),
+                                ));
+                                r.spawn((
+                                    Button,
+                                    UiAction::StartRebind(action),
+                                    Node {
+                                        min_width: Val::Px(78.0),
+                                        padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                                        border: UiRect::all(Val::Px(1.0)),
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(if is_listening {
+                                        COL_BTN_PRIMARY
+                                    } else {
+                                        COL_BTN
+                                    }),
+                                    BorderColor(if is_listening {
+                                        COL_BRASS
+                                    } else {
+                                        COL_BORDER
+                                    }),
+                                ))
+                                .with_children(|b| {
+                                    b.spawn((
+                                        Text::new(key_label),
+                                        TextFont {
+                                            font_size: 11.0,
+                                            ..default()
+                                        },
+                                        TextColor(if is_listening {
+                                            COL_BRASS
+                                        } else {
+                                            COL_INK_LIGHT
+                                        }),
+                                    ));
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let notes = "Mouse: Look around\n\
+                 Left Click: Interact, turn book pages, or drop held book into chasm at edge / while falling\n\
+                 Right Click: Stow held book to satchel, take shelf book into hand, or close book\n\
+                 Clocks above Return Slots show the real-time hour; shelves reset at 06:30";
+            #[cfg(target_arch = "wasm32")]
+            let notes = "Mouse: Look around (Esc releases browser cursor; click view to re-lock)\n\
+                 Left Click: Interact, turn book pages, or drop held book into chasm at edge / while falling\n\
+                 Right Click: Stow held book to satchel, take shelf book into hand, or close book\n\
+                 Clocks above Return Slots show the real-time hour; shelves reset at 06:30";
+
+            ctrl.spawn((
+                Text::new(notes),
+                TextFont {
+                    font_size: 11.0,
+                    ..default()
+                },
+                TextColor(COL_INK_MUTED),
+                Node {
+                    margin: UiRect::top(Val::Px(4.0)),
+                    ..default()
+                },
+            ));
+        });
+}
+
 fn spawn_title_modal(
     commands: &mut Commands,
     state: &TitleInputState,
+    settings: &UserSettings,
     spawn_preset: SpawnPreset,
 ) {
     commands
@@ -1177,12 +1402,14 @@ fn spawn_title_modal(
         .with_children(|root| {
             root.spawn((
                 Node {
-                    width: Val::Px(580.0),
-                    max_width: Val::Percent(92.0),
+                    width: Val::Px(720.0),
+                    max_width: Val::Percent(95.0),
+                    max_height: Val::Percent(94.0),
                     flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(14.0),
-                    padding: UiRect::all(Val::Px(32.0)),
+                    row_gap: Val::Px(10.0),
+                    padding: UiRect::all(Val::Px(24.0)),
                     border: UiRect::all(Val::Px(1.0)),
+                    overflow: Overflow::clip_y(),
                     ..default()
                 },
                 BackgroundColor(COL_PANEL_BG),
@@ -1200,7 +1427,7 @@ fn spawn_title_modal(
                 card.spawn((
                     Text::new("A Short Stay in a Library"),
                     TextFont {
-                        font_size: 32.0,
+                        font_size: 30.0,
                         ..default()
                     },
                     TextColor(COL_INK_LIGHT),
@@ -1212,7 +1439,7 @@ fn spawn_title_modal(
                          story of your life. Find it, drop it into any Return Slot, and your stay ends.",
                     ),
                     TextFont {
-                        font_size: 14.0,
+                        font_size: 13.0,
                         ..default()
                     },
                     TextColor(COL_INK_MUTED),
@@ -1240,7 +1467,7 @@ fn spawn_title_modal(
                     box_n.spawn((
                         Text::new(info),
                         TextFont {
-                            font_size: 13.0,
+                            font_size: 12.5,
                             ..default()
                         },
                         TextColor(COL_INK_LIGHT),
@@ -1251,7 +1478,7 @@ fn spawn_title_modal(
                     flex_direction: FlexDirection::Row,
                     column_gap: Val::Px(10.0),
                     flex_wrap: FlexWrap::Wrap,
-                    row_gap: Val::Px(10.0),
+                    row_gap: Val::Px(8.0),
                     ..default()
                 })
                 .with_children(|row| {
@@ -1260,12 +1487,14 @@ fn spawn_title_modal(
                             row,
                             &format!("Resume ({})", state.existing_summary),
                             UiAction::ResumeSave,
-                            14.0,
+                            13.5,
                         );
                     }
-                    spawn_btn(row, "Begin", UiAction::StartNew, 14.0);
-                    spawn_btn(row, "Reroll Seed", UiAction::RerollSeed, 13.0);
+                    spawn_btn(row, "Begin", UiAction::StartNew, 13.5);
+                    spawn_btn(row, "Reroll Seed", UiAction::RerollSeed, 12.5);
                 });
+
+                spawn_controls_panel(card, settings, state.listening_for);
             });
         });
 }
@@ -1376,6 +1605,7 @@ fn spawn_book_reader_modal(
 fn spawn_return_slot_modal(
     commands: &mut Commands,
     session: &GameSession,
+    settings: &UserSettings,
     state: &ReturnSlotState,
 ) {
     commands
@@ -1423,7 +1653,16 @@ fn spawn_return_slot_modal(
                                 },
                                 TextColor(COL_BRASS),
                             ));
-                            spawn_btn(h, "Close [E / Esc]", UiAction::CloseToPlay, 12.0);
+                            spawn_btn(
+                                h,
+                                &format!(
+                                    "Close [{} / {}]",
+                                    key_to_name(settings.keys.interact),
+                                    key_to_name(settings.keys.pause)
+                                ),
+                                UiAction::CloseToPlay,
+                                12.0,
+                            );
                         });
 
                     if let Some((_, spine, _)) = &state.pending_drop {
@@ -1535,6 +1774,7 @@ fn spawn_return_slot_modal(
 fn spawn_journal_modal(
     commands: &mut Commands,
     session: &GameSession,
+    settings: &UserSettings,
     state: &JournalUiState,
 ) {
     commands
@@ -1584,7 +1824,16 @@ fn spawn_journal_modal(
                                 },
                                 TextColor(COL_BRASS),
                             ));
-                            spawn_btn(h, "Close [J / Esc]", UiAction::CloseToPlay, 12.0);
+                            spawn_btn(
+                                h,
+                                &format!(
+                                    "Close [{} / {}]",
+                                    key_to_name(settings.keys.journal),
+                                    key_to_name(settings.keys.pause)
+                                ),
+                                UiAction::CloseToPlay,
+                                12.0,
+                            );
                         });
 
                     panel
@@ -1887,138 +2136,8 @@ fn spawn_pause_modal(
                             spawn_btn(row, "Save Now", UiAction::SaveNow, 11.5);
                         });
 
-                    // Rebindable Controls panel - clean newline/row formatting
-                    panel
-                        .spawn((
-                            Node {
-                                flex_direction: FlexDirection::Column,
-                                row_gap: Val::Px(5.0),
-                                padding: UiRect::all(Val::Px(12.0)),
-                                border: UiRect::all(Val::Px(1.0)),
-                                ..default()
-                            },
-                            BackgroundColor(COL_CARD_BG),
-                            BorderColor(COL_BORDER),
-                        ))
-                        .with_children(|ctrl| {
-                            ctrl.spawn(Node {
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
-                                ..default()
-                            })
-                            .with_children(|ch| {
-                                ch.spawn((
-                                    Text::new("Controls (click a key to rebind)"),
-                                    TextFont {
-                                        font_size: 12.5,
-                                        ..default()
-                                    },
-                                    TextColor(COL_BRASS),
-                                ));
-                                spawn_btn(ch, "Reset Defaults", UiAction::ResetControls, 10.5);
-                            });
-
-                            ctrl.spawn(Node {
-                                flex_direction: FlexDirection::Row,
-                                column_gap: Val::Px(18.0),
-                                width: Val::Percent(100.0),
-                                ..default()
-                            })
-                            .with_children(|cols| {
-                                for chunk in ControlAction::ALL.chunks(5) {
-                                    cols.spawn(Node {
-                                        flex_direction: FlexDirection::Column,
-                                        row_gap: Val::Px(4.0),
-                                        flex_grow: 1.0,
-                                        ..default()
-                                    })
-                                    .with_children(|col| {
-                                        for &action in chunk {
-                                            let is_listening =
-                                                state.listening_for == Some(action);
-                                            let key_label = if is_listening {
-                                                "Press key...".to_string()
-                                            } else {
-                                                key_to_name(settings.keys.get(action)).to_string()
-                                            };
-                                            col.spawn(Node {
-                                                flex_direction: FlexDirection::Row,
-                                                justify_content: JustifyContent::SpaceBetween,
-                                                align_items: AlignItems::Center,
-                                                ..default()
-                                            })
-                                            .with_children(|r| {
-                                                r.spawn((
-                                                    Text::new(action.label()),
-                                                    TextFont {
-                                                        font_size: 11.5,
-                                                        ..default()
-                                                    },
-                                                    TextColor(COL_INK_LIGHT),
-                                                ));
-                                                r.spawn((
-                                                    Button,
-                                                    UiAction::StartRebind(action),
-                                                    Node {
-                                                        min_width: Val::Px(78.0),
-                                                        padding: UiRect::axes(
-                                                            Val::Px(8.0),
-                                                            Val::Px(3.0),
-                                                        ),
-                                                        border: UiRect::all(Val::Px(1.0)),
-                                                        justify_content: JustifyContent::Center,
-                                                        align_items: AlignItems::Center,
-                                                        ..default()
-                                                    },
-                                                    BackgroundColor(if is_listening {
-                                                        COL_BTN_PRIMARY
-                                                    } else {
-                                                        COL_BTN
-                                                    }),
-                                                    BorderColor(if is_listening {
-                                                        COL_BRASS
-                                                    } else {
-                                                        COL_BORDER
-                                                    }),
-                                                ))
-                                                .with_children(|b| {
-                                                    b.spawn((
-                                                        Text::new(key_label),
-                                                        TextFont {
-                                                            font_size: 11.0,
-                                                            ..default()
-                                                        },
-                                                        TextColor(if is_listening {
-                                                            COL_BRASS
-                                                        } else {
-                                                            COL_INK_LIGHT
-                                                        }),
-                                                    ));
-                                                });
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-
-                            ctrl.spawn((
-                                Text::new(
-                                    "Mouse: Look around\n\
-                                     Left Click: Interact, turn book pages, or drop held book into chasm at edge / while falling\n\
-                                     Right Click: Stow held book to satchel, take shelf book into hand, or close book\n\
-                                     Clocks above Return Slots show the real-time hour; shelves reset at 06:30",
-                                ),
-                                TextFont {
-                                    font_size: 11.0,
-                                    ..default()
-                                },
-                                TextColor(COL_INK_MUTED),
-                                Node {
-                                    margin: UiRect::top(Val::Px(4.0)),
-                                    ..default()
-                                },
-                            ));
-                        });
+                    // Rebindable Controls panel - shared with the start screen
+                    spawn_controls_panel(panel, settings, state.listening_for);
 
                     panel
                         .spawn((

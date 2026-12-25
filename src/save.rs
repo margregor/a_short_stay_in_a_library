@@ -1,19 +1,29 @@
 use crate::constants::{BookAddress, Wing};
-use crate::coord::{LibraryAxis, AXIS_BYTE_LEN};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::coord::AXIS_BYTE_LEN;
+use crate::coord::LibraryAxis;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{BufReader, BufWriter};
+use std::io::{self, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 pub const MAX_SATCHEL_SIZE: usize = 6;
 pub const SECONDS_PER_DAY: f32 = 86_400.0;
 pub const MORNING_SECONDS: f32 = 6.5 * 3600.0; // 06:30 fully bright
 pub const START_MORNING_SECONDS: f32 = 8.0 * 3600.0; // 08:00
+#[cfg(not(target_arch = "wasm32"))]
 pub const SAVE_FILE_PATH: &str = "save.bin";
+#[cfg(target_arch = "wasm32")]
+const WASM_SAVE_KEY: &str = "ssil_save_v4";
 
 const SAVE_MAGIC: &[u8; 4] = b"SSIL";
 const SAVE_VERSION: u32 = 4;
 
 /// Fixed-size binary byte count on disk — strictly constant forever regardless of search duration!
+#[cfg(not(target_arch = "wasm32"))]
 pub const STATIC_SAVE_FILE_BYTES: usize = 4 // magic
     + 4 // version
     + 41 // world_seed (len + 40)
@@ -321,6 +331,7 @@ impl SaveData {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write_binary<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(SAVE_MAGIC)?;
         w.write_all(&SAVE_VERSION.to_le_bytes())?;
@@ -349,6 +360,7 @@ impl SaveData {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_binary<R: Read>(r: &mut R) -> io::Result<Self> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
@@ -404,6 +416,7 @@ impl SaveData {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_opt_book<W: Write>(
     slot: &Option<SatchelBook>,
     zero_addr: &BookAddress,
@@ -422,6 +435,7 @@ fn write_opt_book<W: Write>(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_opt_book<R: Read>(r: &mut R) -> io::Result<Option<SatchelBook>> {
     let mut present = [0u8; 1];
     r.read_exact(&mut present)?;
@@ -437,6 +451,7 @@ fn read_opt_book<R: Read>(r: &mut R) -> io::Result<Option<SatchelBook>> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_book_address<W: Write>(addr: &BookAddress, w: &mut W) -> io::Result<()> {
     addr.floor.write_bytes(w)?;
     addr.gallery.write_bytes(w)?;
@@ -449,6 +464,7 @@ fn write_book_address<W: Write>(addr: &BookAddress, w: &mut W) -> io::Result<()>
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_book_address<R: Read>(r: &mut R) -> io::Result<BookAddress> {
     let floor = LibraryAxis::read_bytes(r)?;
     let gallery = LibraryAxis::read_bytes(r)?;
@@ -502,6 +518,12 @@ pub fn next_morning_time() -> f32 {
     MORNING_SECONDS
 }
 
+/// Returns true on the frame the in-game clock crosses 06:30 while awake,
+/// triggering the momentary dawn unconsciousness and daily Library reset.
+pub fn crossed_dawn_reset(prev_seconds: f32, next_raw_seconds: f32) -> bool {
+    prev_seconds < MORNING_SECONDS && next_raw_seconds >= MORNING_SECONDS
+}
+
 pub fn format_clock(time_of_day_seconds: f32) -> String {
     let s = time_of_day_seconds.rem_euclid(SECONDS_PER_DAY) as u32;
     let hours = s / 3600;
@@ -509,6 +531,7 @@ pub fn format_clock(time_of_day_seconds: f32) -> String {
     format!("{hours:02}:{mins:02}")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_disk(save: &SaveData) {
     if let Ok(file) = File::create(SAVE_FILE_PATH) {
         let mut w = BufWriter::new(file);
@@ -517,6 +540,7 @@ pub fn save_to_disk(save: &SaveData) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_disk_async(save: SaveData) {
     bevy::tasks::IoTaskPool::get()
         .spawn(async move {
@@ -525,6 +549,7 @@ pub fn save_to_disk_async(save: SaveData) {
         .detach();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_from_disk() -> Option<SaveData> {
     if !Path::new(SAVE_FILE_PATH).exists() {
         return None;
@@ -537,7 +562,166 @@ pub fn load_from_disk() -> Option<SaveData> {
     SaveData::read_binary(&mut r).ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn delete_save_file() {
     let _ = fs::remove_file(SAVE_FILE_PATH);
     let _ = fs::remove_file("save.json");
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_rle_book_addr<W: Write>(addr: &BookAddress, w: &mut W) -> io::Result<()> {
+    addr.floor.write_rle_bytes(w)?;
+    addr.gallery.write_rle_bytes(w)?;
+    w.write_all(&[
+        addr.wing.index() as u8,
+        addr.bookcase,
+        addr.shelf,
+        addr.volume,
+    ])
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_rle_book_addr<R: Read>(r: &mut R) -> io::Result<BookAddress> {
+    let floor = LibraryAxis::read_rle_bytes(r)?;
+    let gallery = LibraryAxis::read_rle_bytes(r)?;
+    let mut tail = [0u8; 4];
+    r.read_exact(&mut tail)?;
+    Ok(BookAddress {
+        floor,
+        gallery,
+        wing: Wing::from_index(tail[0] as usize),
+        bookcase: tail[1].min(3),
+        shelf: tail[2].min(4),
+        volume: tail[3].min(31),
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_rle_opt_book<W: Write>(slot: &Option<SatchelBook>, w: &mut W) -> io::Result<()> {
+    if let Some(b) = slot {
+        w.write_all(&[1u8])?;
+        b.spine_text.write_bytes(w)?;
+        write_rle_book_addr(&b.address, w)?;
+    } else {
+        w.write_all(&[0u8])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_rle_opt_book<R: Read>(r: &mut R) -> io::Result<Option<SatchelBook>> {
+    let mut present = [0u8; 1];
+    r.read_exact(&mut present)?;
+    if present[0] == 0 {
+        return Ok(None);
+    }
+    let spine_text = FixedStr::<16>::read_bytes(r)?;
+    let address = read_rle_book_addr(r)?;
+    Ok(Some(SatchelBook {
+        address,
+        spine_text,
+    }))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_to_disk_async(save: SaveData) {
+    use base64::Engine;
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+        return;
+    };
+    let mut buf = Vec::with_capacity(2048);
+    let ok = (|| -> io::Result<()> {
+        buf.write_all(SAVE_MAGIC)?;
+        buf.write_all(&SAVE_VERSION.to_le_bytes())?;
+        save.world_seed.write_bytes(&mut buf)?;
+        save.custom_name.write_bytes(&mut buf)?;
+        save.position.floor.write_rle_bytes(&mut buf)?;
+        save.position.gallery.write_rle_bytes(&mut buf)?;
+        buf.write_all(&[save.position.wing.index() as u8])?;
+        buf.write_all(&save.position.local_x.to_le_bytes())?;
+        buf.write_all(&save.position.local_z.to_le_bytes())?;
+        buf.write_all(&save.position.yaw.to_le_bytes())?;
+        buf.write_all(&save.position.pitch.to_le_bytes())?;
+        buf.write_all(&save.time_of_day_seconds.to_le_bytes())?;
+        buf.write_all(&[u8::from(save.has_won)])?;
+        write_rle_opt_book(&save.in_hand, &mut buf)?;
+        for slot in &save.satchel {
+            write_rle_opt_book(slot, &mut buf)?;
+        }
+        Ok(())
+    })();
+    if ok.is_ok() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&buf);
+        let _ = storage.set_item(WASM_SAVE_KEY, &encoded);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_from_disk() -> Option<SaveData> {
+    use base64::Engine;
+    let storage = web_sys::window()?.local_storage().ok()??;
+    let encoded = storage.get_item(WASM_SAVE_KEY).ok()??;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    let mut r = &bytes[..];
+
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).ok()?;
+    if &magic != SAVE_MAGIC {
+        return None;
+    }
+    let mut ver_b = [0u8; 4];
+    r.read_exact(&mut ver_b).ok()?;
+    if u32::from_le_bytes(ver_b) != SAVE_VERSION {
+        return None;
+    }
+    let world_seed = FixedStr::<40>::read_bytes(&mut r).ok()?;
+    let custom_name = FixedStr::<40>::read_bytes(&mut r).ok()?;
+    let floor = LibraryAxis::read_rle_bytes(&mut r).ok()?;
+    let gallery = LibraryAxis::read_rle_bytes(&mut r).ok()?;
+    let mut wing_b = [0u8; 1];
+    r.read_exact(&mut wing_b).ok()?;
+    let local_x = read_f32(&mut r).ok()?;
+    let local_z = read_f32(&mut r).ok()?;
+    let yaw = read_f32(&mut r).ok()?;
+    let pitch = read_f32(&mut r).ok()?;
+    let time_of_day_seconds = read_f32(&mut r).ok()?.rem_euclid(SECONDS_PER_DAY);
+    let mut won_b = [0u8; 1];
+    r.read_exact(&mut won_b).ok()?;
+    let in_hand = read_rle_opt_book(&mut r).ok()?;
+    let mut satchel: [Option<SatchelBook>; MAX_SATCHEL_SIZE] = std::array::from_fn(|_| None);
+    for slot in &mut satchel {
+        *slot = read_rle_opt_book(&mut r).ok()?;
+    }
+
+    // Re-derive target_address deterministically from world_seed + custom_name (keeps localStorage tiny!)
+    let story = crate::story::generate_life_story(world_seed.as_str(), custom_name.as_str());
+    let target_address = crate::babel::derive_target_address(world_seed.as_str(), &story);
+
+    Some(SaveData {
+        world_seed,
+        custom_name,
+        target_address,
+        position: SavedPosition {
+            floor,
+            gallery,
+            wing: Wing::from_index(wing_b[0] as usize),
+            local_x,
+            local_z,
+            yaw,
+            pitch,
+        },
+        time_of_day_seconds,
+        in_hand,
+        satchel,
+        has_won: won_b[0] != 0,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn delete_save_file() {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.remove_item(WASM_SAVE_KEY);
+    }
 }

@@ -1,9 +1,16 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+#[cfg(not(target_arch = "wasm32"))]
 const SETTINGS_FILE_PATH: &str = "settings.json";
+#[cfg(target_arch = "wasm32")]
+const WASM_SETTINGS_KEY: &str = "ssil_settings_v2";
+#[cfg(target_arch = "wasm32")]
+const WASM_SETTINGS_KEY_V1: &str = "ssil_settings_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlAction {
@@ -75,7 +82,10 @@ impl Default for KeyBindings {
             interact: KeyCode::KeyE,
             take_book: KeyCode::KeyT,
             journal: KeyCode::KeyJ,
+            #[cfg(not(target_arch = "wasm32"))]
             pause: KeyCode::Escape,
+            #[cfg(target_arch = "wasm32")]
+            pause: KeyCode::KeyP,
         }
     }
 }
@@ -144,11 +154,48 @@ struct SettingsDisk {
 
 impl UserSettings {
     pub fn load() -> Self {
-        if !Path::new(SETTINGS_FILE_PATH).exists() {
-            return Self::default();
-        }
-        let Ok(raw) = fs::read_to_string(SETTINGS_FILE_PATH) else {
-            return Self::default();
+        let raw = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if !Path::new(SETTINGS_FILE_PATH).exists() {
+                    return Self::default();
+                }
+                let Ok(s) = fs::read_to_string(SETTINGS_FILE_PATH) else {
+                    return Self::default();
+                };
+                s
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+                if let Some(s) = storage
+                    .as_ref()
+                    .and_then(|st| st.get_item(WASM_SETTINGS_KEY).ok().flatten())
+                {
+                    s
+                } else if let Some(v1) = storage
+                    .as_ref()
+                    .and_then(|st| st.get_item(WASM_SETTINGS_KEY_V1).ok().flatten())
+                {
+                    if let Ok(mut d) = serde_json::from_str::<SettingsDisk>(&v1) {
+                        if d.pause == "Esc" {
+                            d.pause = key_to_name(KeyBindings::default().pause).to_string();
+                        }
+                        if let Ok(migrated) = serde_json::to_string_pretty(&d) {
+                            if let Some(st) = storage.as_ref() {
+                                let _ = st.set_item(WASM_SETTINGS_KEY, &migrated);
+                            }
+                            migrated
+                        } else {
+                            v1
+                        }
+                    } else {
+                        return Self::default();
+                    }
+                } else {
+                    return Self::default();
+                }
+            }
         };
         let Ok(d) = serde_json::from_str::<SettingsDisk>(&raw) else {
             return Self::default();
@@ -186,7 +233,18 @@ impl UserSettings {
             pause: key_to_name(self.keys.pause).to_string(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&d) {
-            let _ = fs::write(SETTINGS_FILE_PATH, json);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = fs::write(SETTINGS_FILE_PATH, json);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                if let Some(storage) =
+                    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+                {
+                    let _ = storage.set_item(WASM_SETTINGS_KEY, &json);
+                }
+            }
         }
     }
 }

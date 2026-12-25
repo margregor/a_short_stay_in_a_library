@@ -1,20 +1,27 @@
 use bevy::prelude::*;
 use std::f32::consts::TAU;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub type SoundHandle = Handle<AudioSource>;
+
+#[cfg(target_arch = "wasm32")]
+pub type SoundHandle = usize;
+
 #[derive(Resource)]
 pub struct AudioBank {
-    pub footstep: Handle<AudioSource>,
-    pub book_pull: Handle<AudioSource>,
-    pub page_turn: Handle<AudioSource>,
-    pub reject: Handle<AudioSource>,
-    pub impact: Handle<AudioSource>,
-    pub ascension: Handle<AudioSource>,
+    pub footstep: SoundHandle,
+    pub book_pull: SoundHandle,
+    pub page_turn: SoundHandle,
+    pub reject: SoundHandle,
+    pub impact: SoundHandle,
+    pub ascension: SoundHandle,
     pub volume: f32,
     pub muted: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AudioBank {
-    pub fn play(&self, commands: &mut Commands, sound: &Handle<AudioSource>) {
+    pub fn play(&self, commands: &mut Commands, sound: &SoundHandle) {
         if self.muted || self.volume <= 0.001 {
             return;
         }
@@ -26,6 +33,7 @@ impl AudioBank {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn setup_audio_bank(mut commands: Commands, mut audio_assets: ResMut<Assets<AudioSource>>) {
     let make = |assets: &mut Assets<AudioSource>, samples: &[f32]| -> Handle<AudioSource> {
         let bytes = encode_pcm16_wav(samples, 22050);
@@ -53,6 +61,152 @@ pub fn setup_audio_bank(mut commands: Commands, mut audio_assets: ResMut<Assets<
     });
 }
 
+#[cfg(target_arch = "wasm32")]
+mod web_audio {
+    use std::cell::RefCell;
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+    use web_sys::{AudioBuffer, AudioContext, AudioContextState};
+
+    const SAMPLE_RATE: f32 = 22050.0;
+
+    struct WebAudioState {
+        samples: Vec<Vec<f32>>,
+        ctx: Option<AudioContext>,
+        buffers: Vec<AudioBuffer>,
+        listeners_attached: bool,
+    }
+
+    thread_local! {
+        static STATE: RefCell<WebAudioState> = const {
+            RefCell::new(WebAudioState {
+                samples: Vec::new(),
+                ctx: None,
+                buffers: Vec::new(),
+                listeners_attached: false,
+            })
+        };
+    }
+
+    pub fn init_samples(samples: Vec<Vec<f32>>) {
+        let should_attach = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.samples = samples;
+            st.buffers.clear();
+            if !st.listeners_attached {
+                st.listeners_attached = true;
+                true
+            } else {
+                false
+            }
+        });
+
+        if should_attach {
+            if let Some(window) = web_sys::window() {
+                let cb = Closure::<dyn FnMut()>::new(|| {
+                    ensure_unlocked();
+                });
+                let _ = window
+                    .add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
+                let _ = window
+                    .add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
+        }
+    }
+
+    pub fn ensure_unlocked() {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.ctx.is_none() {
+                if let Ok(ctx) = AudioContext::new() {
+                    st.ctx = Some(ctx);
+                }
+            }
+            if let Some(ref ctx) = st.ctx {
+                if ctx.state() != AudioContextState::Running {
+                    let _ = ctx.resume();
+                }
+                if st.buffers.is_empty() && !st.samples.is_empty() {
+                    let mut built = Vec::with_capacity(st.samples.len());
+                    for pcm in &st.samples {
+                        if let Ok(buf) = ctx.create_buffer(1, pcm.len() as u32, SAMPLE_RATE) {
+                            let _ = buf.copy_to_channel(pcm, 0);
+                            built.push(buf);
+                        }
+                    }
+                    if built.len() == st.samples.len() {
+                        st.buffers = built;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn play_sound(idx: usize, volume: f32) {
+        ensure_unlocked();
+        STATE.with(|s| {
+            let st = s.borrow();
+            let Some(ref ctx) = st.ctx else {
+                return;
+            };
+            let Some(buf) = st.buffers.get(idx) else {
+                return;
+            };
+            if ctx.state() != AudioContextState::Running {
+                let _ = ctx.resume();
+            }
+            let Ok(source) = ctx.create_buffer_source() else {
+                return;
+            };
+            source.set_buffer(Some(buf));
+            let Ok(gain) = ctx.create_gain() else {
+                return;
+            };
+            gain.gain().set_value(volume);
+            if source.connect_with_audio_node(&gain).is_ok()
+                && gain.connect_with_audio_node(&ctx.destination()).is_ok()
+            {
+                let _ = source.start();
+            }
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl AudioBank {
+    pub fn play(&self, _commands: &mut Commands, sound: &SoundHandle) {
+        if self.muted || self.volume <= 0.001 {
+            return;
+        }
+        web_audio::play_sound(*sound, self.volume);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn setup_audio_bank(mut commands: Commands) {
+    web_audio::init_samples(vec![
+        synth_footstep(22050),
+        synth_book_pull(22050),
+        synth_page_turn(22050),
+        synth_reject(22050),
+        synth_impact(22050),
+        synth_ascension(22050),
+    ]);
+
+    commands.insert_resource(AudioBank {
+        footstep: 0,
+        book_pull: 1,
+        page_turn: 2,
+        reject: 3,
+        impact: 4,
+        ascension: 5,
+        volume: 0.55,
+        muted: false,
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
     let file_len = 36 + data_len;

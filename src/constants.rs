@@ -80,6 +80,7 @@ pub struct BookAddress {
 }
 
 impl BookAddress {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn zero() -> Self {
         Self {
             floor: LibraryAxis::zero(),
