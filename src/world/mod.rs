@@ -21,7 +21,7 @@ use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
 use bevy::tasks::{block_on, futures_lite::future::poll_once, AsyncComputeTaskPool, Task};
 use bevy::window::{CursorGrabMode, Monitor, PrimaryMonitor, PrimaryWindow, WindowFocused};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
@@ -531,51 +531,103 @@ pub struct FillSunLight;
 pub struct PlayerFillLight;
 
 #[derive(Component)]
-pub struct ChunkEntity {
-    pub chunk_floor_low64: u64,
-    pub chunk_gallery_low64: u64,
-}
+pub struct ChunkGridRoot;
+
+#[derive(Component)]
+pub struct ChunkSubMesh;
 
 #[derive(Resource)]
 pub struct LibraryMaterials {
-    pub matte: Handle<StandardMaterial>,
-    pub metal: Handle<StandardMaterial>,
-    pub books: Handle<StandardMaterial>,
     pub overhead_bulbs: Handle<StandardMaterial>,
-    pub warm_glow: Handle<StandardMaterial>,
 }
 
-pub struct LoadedChunkRecord {
-    pub entity: Entity,
+#[derive(Clone)]
+pub struct ChunkMeshHandles {
+    pub matte: Handle<Mesh>,
+    pub metal: Handle<Mesh>,
+    pub books: Handle<Mesh>,
+    pub bulbs: Handle<Mesh>,
+    pub warm_glow: Handle<Mesh>,
+    pub has_warm: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TemplateKey {
+    pub gallery_base_mod5: u8,
     pub lod: ChunkLod,
+    pub bounds: ChunkBounds,
 }
 
+impl TemplateKey {
+    fn canonical(gallery_base_mod5: u8, lod: ChunkLod, bounds: ChunkBounds) -> Self {
+        Self {
+            // Lod2 does not depend on gallery mod 5, so all 5 share 1 single GPU mesh!
+            gallery_base_mod5: if lod == ChunkLod::Lod2 {
+                0
+            } else {
+                gallery_base_mod5
+            },
+            lod,
+            bounds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotVisual {
+    Hidden,
+    Template(TemplateKey),
+    Custom {
+        chunk_floor_low64: u64,
+        chunk_gallery_low64: u64,
+        revision: u64,
+    },
+}
+
+pub struct ChunkGridSlot {
+    pub df: i64,
+    pub dg: i64,
+    pub root: Entity,
+    pub matte_ent: Entity,
+    pub metal_ent: Entity,
+    pub books_ent: Entity,
+    pub bulbs_ent: Entity,
+    pub warm_ent: Entity,
+    pub visual: SlotVisual,
+}
+
+/// Zero-churn fixed-grid chunk renderer backed by shared GPU mesh templates.
+/// Diving at 85,000 m/s requires ZERO mesh generation, ZERO GPU uploads, and ZERO entity spawns!
 #[derive(Resource, Default)]
 pub struct ChunkManager {
-    pub loaded: HashMap<(u64, u64), LoadedChunkRecord>,
-    pub pending: HashMap<(u64, u64), (ChunkLod, Task<BuiltChunkData>)>,
-    pub dirty: HashSet<(u64, u64)>,
+    pub slots: Vec<ChunkGridSlot>,
+    pub empty_mesh: Option<Handle<Mesh>>,
+    pub templates: HashMap<TemplateKey, ChunkMeshHandles>,
+    pub pending_templates: HashMap<TemplateKey, Task<BuiltChunkData>>,
+    /// Only Lod0 chunks containing examined or missing books need custom meshes (bounded to nearby Lod0!).
+    pub custom_cache: HashMap<(u64, u64), (u64, ChunkMeshHandles)>,
+    pub pending_custom: HashMap<(u64, u64), (u64, Task<BuiltChunkData>)>,
+    pub custom_revision: u64,
 }
 
 impl ChunkManager {
-    pub fn clear_all(&mut self, commands: &mut Commands) {
-        for (_, rec) in self.loaded.drain() {
-            commands.entity(rec.entity).despawn_recursive();
-        }
-        self.pending.clear();
-        self.dirty.clear();
+    pub fn clear_all(&mut self, _commands: &mut Commands) {
+        self.custom_cache.clear();
+        self.pending_custom.clear();
+        self.custom_revision = self.custom_revision.wrapping_add(1);
     }
 
     pub fn mark_book_chunk_dirty(&mut self, floor: &LibraryAxis, gallery: &LibraryAxis) {
-        self.dirty.insert((floor.chunk_low64(), gallery.chunk_low64()));
+        let key = (floor.chunk_low64(), gallery.chunk_low64());
+        self.custom_cache.remove(&key);
+        self.pending_custom.remove(&key);
+        self.custom_revision = self.custom_revision.wrapping_add(1);
     }
 
     pub fn mark_all_lod0_dirty(&mut self) {
-        for (&key, rec) in &self.loaded {
-            if rec.lod == ChunkLod::Lod0 {
-                self.dirty.insert(key);
-            }
-        }
+        self.custom_cache.clear();
+        self.pending_custom.clear();
+        self.custom_revision = self.custom_revision.wrapping_add(1);
     }
 }
 
@@ -603,6 +655,7 @@ pub fn setup_world_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut chunk_mgr: ResMut<ChunkManager>,
 ) {
     let matte = materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -635,12 +688,112 @@ pub fn setup_world_scene(
     });
 
     commands.insert_resource(LibraryMaterials {
-        matte,
-        metal,
-        books,
-        overhead_bulbs,
-        warm_glow,
+        overhead_bulbs: overhead_bulbs.clone(),
     });
+
+    // Spawn the strictly fixed 13x13 chunk grid slots once on startup (zero runtime entity churn!)
+    // Placeholder mesh MUST have valid vertex attributes & non-zero vertex size for Bevy 0.15's mesh allocator.
+    let mut placeholder = Mesh::new(
+        bevy::render::mesh::PrimitiveTopology::TriangleList,
+        bevy::render::render_asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    placeholder.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 3]);
+    placeholder.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0_f32, 1.0, 0.0]; 3]);
+    placeholder.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0_f32; 2]; 3]);
+    placeholder.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 3]);
+    placeholder.insert_indices(bevy::render::mesh::Indices::U32(vec![0, 0, 0]));
+    let empty_mesh = meshes.add(placeholder);
+    chunk_mgr.empty_mesh = Some(empty_mesh.clone());
+    chunk_mgr.slots.clear();
+    for df in -CHUNK_RADIUS_Y..=CHUNK_RADIUS_Y {
+        for dg in -CHUNK_RADIUS_Z..=CHUNK_RADIUS_Z {
+            let mut matte_ent = Entity::PLACEHOLDER;
+            let mut metal_ent = Entity::PLACEHOLDER;
+            let mut books_ent = Entity::PLACEHOLDER;
+            let mut bulbs_ent = Entity::PLACEHOLDER;
+            let mut warm_ent = Entity::PLACEHOLDER;
+            let root = commands
+                .spawn((
+                    Transform::default(),
+                    Visibility::Hidden,
+                    ChunkGridRoot,
+                ))
+                .with_children(|parent| {
+                    matte_ent = parent
+                        .spawn((
+                            Mesh3d(empty_mesh.clone()),
+                            MeshMaterial3d(matte.clone()),
+                            ChunkSubMesh,
+                        ))
+                        .id();
+                    metal_ent = parent
+                        .spawn((
+                            Mesh3d(empty_mesh.clone()),
+                            MeshMaterial3d(metal.clone()),
+                            ChunkSubMesh,
+                        ))
+                        .id();
+                    books_ent = parent
+                        .spawn((
+                            Mesh3d(empty_mesh.clone()),
+                            MeshMaterial3d(books.clone()),
+                            ChunkSubMesh,
+                        ))
+                        .id();
+                    bulbs_ent = parent
+                        .spawn((
+                            Mesh3d(empty_mesh.clone()),
+                            MeshMaterial3d(overhead_bulbs.clone()),
+                            ChunkSubMesh,
+                        ))
+                        .id();
+                    warm_ent = parent
+                        .spawn((
+                            Mesh3d(empty_mesh.clone()),
+                            MeshMaterial3d(warm_glow.clone()),
+                            Visibility::Hidden,
+                            ChunkSubMesh,
+                        ))
+                        .id();
+                })
+                .id();
+            chunk_mgr.slots.push(ChunkGridSlot {
+                df,
+                dg,
+                root,
+                matte_ent,
+                metal_ent,
+                books_ent,
+                bulbs_ent,
+                warm_ent,
+                visual: SlotVisual::Hidden,
+            });
+        }
+    }
+
+    // Pre-warm all 11 core interior GPU templates + bottom Lod2 off-thread immediately at startup
+    let pool = AsyncComputeTaskPool::get();
+    let interior = ChunkBounds::default();
+    let mut prewarm_keys = Vec::with_capacity(12);
+    prewarm_keys.push(TemplateKey::canonical(0, ChunkLod::Lod2, interior));
+    prewarm_keys.push(TemplateKey::canonical(
+        0,
+        ChunkLod::Lod2,
+        ChunkBounds {
+            has_bottom: true,
+            ..default()
+        },
+    ));
+    for m in 0..5u8 {
+        prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod1, interior));
+        prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod0, interior));
+    }
+    for tk in prewarm_keys {
+        let task = pool.spawn(async move {
+            build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[])
+        });
+        chunk_mgr.pending_templates.insert(tk, task);
+    }
 
     // Reusable live 3D analog clock hand assemblies (one for West Wing, one for East Wing)
     let hand_dark_mat = materials.add(StandardMaterial {
@@ -952,16 +1105,70 @@ pub fn sync_cursor_grab_system(
     }
 }
 
+fn upload_built_chunk(
+    built: BuiltChunkData,
+    meshes: &mut Assets<Mesh>,
+    empty_mesh: &Handle<Mesh>,
+) -> ChunkMeshHandles {
+    let add_or_empty = |m: Mesh, meshes: &mut Assets<Mesh>| {
+        if m.count_vertices() > 0 {
+            meshes.add(m)
+        } else {
+            empty_mesh.clone()
+        }
+    };
+    let has_warm = built.warm_glow_mesh.count_vertices() > 0;
+    ChunkMeshHandles {
+        matte: add_or_empty(built.matte_mesh, meshes),
+        metal: add_or_empty(built.metal_mesh, meshes),
+        books: add_or_empty(built.books_mesh, meshes),
+        bulbs: add_or_empty(built.overhead_bulbs_mesh, meshes),
+        warm_glow: add_or_empty(built.warm_glow_mesh, meshes),
+        has_warm,
+    }
+}
+
+fn apply_handles_to_slot(
+    slot: &ChunkGridSlot,
+    handles: &ChunkMeshHandles,
+    mesh_q: &mut Query<(&mut Mesh3d, &mut Visibility), (With<ChunkSubMesh>, Without<ChunkGridRoot>)>,
+) {
+    if let Ok((mut m, _)) = mesh_q.get_mut(slot.matte_ent) {
+        m.0 = handles.matte.clone();
+    }
+    if let Ok((mut m, _)) = mesh_q.get_mut(slot.metal_ent) {
+        m.0 = handles.metal.clone();
+    }
+    if let Ok((mut m, _)) = mesh_q.get_mut(slot.books_ent) {
+        m.0 = handles.books.clone();
+    }
+    if let Ok((mut m, _)) = mesh_q.get_mut(slot.bulbs_ent) {
+        m.0 = handles.bulbs.clone();
+    }
+    if let Ok((mut m, mut vis)) = mesh_q.get_mut(slot.warm_ent) {
+        m.0 = handles.warm_glow.clone();
+        *vis = if handles.has_warm {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn stream_chunks_system(
-    mut commands: Commands,
     player: Res<PlayerState>,
     session: Res<GameSession>,
     daily_examined: Res<DailyExaminedBooks>,
     mut chunk_mgr: ResMut<ChunkManager>,
-    mats: Res<LibraryMaterials>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut chunk_transforms: Query<(&ChunkEntity, &mut Transform)>,
+    mut root_q: Query<(&mut Transform, &mut Visibility), (With<ChunkGridRoot>, Without<ChunkSubMesh>)>,
+    mut mesh_q: Query<(&mut Mesh3d, &mut Visibility), (With<ChunkSubMesh>, Without<ChunkGridRoot>)>,
 ) {
+    let Some(empty_mesh) = chunk_mgr.empty_mesh.clone() else {
+        return;
+    };
+
     let center_cf = player.floor.chunk_low64();
     let center_cg = player.gallery.chunk_low64();
     let in_chunk_f = player.floor.in_chunk_offset() as i64;
@@ -969,213 +1176,202 @@ pub fn stream_chunks_system(
     let center_chunk_gal_mod5 =
         ((player.gallery.mod5() as i64 - in_chunk_g).rem_euclid(5)) as u8;
 
-    // 1. Update floating-origin world translation of loaded chunks
-    let mut to_despawn: Vec<(u64, u64)> = Vec::new();
-    for (ce, mut tf) in chunk_transforms.iter_mut() {
-        let df_chunk = ce.chunk_floor_low64.wrapping_sub(center_cf) as i64;
-        let dg_chunk = ce.chunk_gallery_low64.wrapping_sub(center_cg) as i64;
-        if df_chunk.abs() > CHUNK_RADIUS_Y + 1 || dg_chunk.abs() > CHUNK_RADIUS_Z + 1 {
-            to_despawn.push((ce.chunk_floor_low64, ce.chunk_gallery_low64));
-            continue;
+    // 1. Poll any finished background template builds (each built ONCE and shared forever!)
+    let mut done_templates: Vec<(TemplateKey, BuiltChunkData)> = Vec::new();
+    for (&tk, task) in chunk_mgr.pending_templates.iter_mut() {
+        if let Some(built) = block_on(poll_once(task)) {
+            done_templates.push((tk, built));
         }
-        let world_y = (df_chunk * CHUNK_FLOORS - in_chunk_f) as f32 * FLOOR_HEIGHT;
-        let world_z = (dg_chunk * CHUNK_GALLERIES - in_chunk_g) as f32 * GALLERY_LENGTH;
-        tf.translation = Vec3::new(0.0, world_y, world_z);
+    }
+    for (tk, built) in done_templates {
+        chunk_mgr.pending_templates.remove(&tk);
+        let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
+        chunk_mgr.templates.insert(tk, handles);
     }
 
-    for key in to_despawn {
-        if let Some(rec) = chunk_mgr.loaded.remove(&key) {
-            commands.entity(rec.entity).despawn_recursive();
+    // 2. Poll any finished custom Lod0 chunk builds (for examined/missing books)
+    let mut done_custom: Vec<((u64, u64), u64, BuiltChunkData)> = Vec::new();
+    for (&key, (rev, task)) in chunk_mgr.pending_custom.iter_mut() {
+        if let Some(built) = block_on(poll_once(task)) {
+            done_custom.push((key, *rev, built));
         }
-        chunk_mgr.pending.remove(&key);
+    }
+    for (key, rev, built) in done_custom {
+        chunk_mgr.pending_custom.remove(&key);
+        if rev == chunk_mgr.custom_revision {
+            let handles = upload_built_chunk(built, &mut meshes, &empty_mesh);
+            chunk_mgr.custom_cache.insert(key, (rev, handles));
+        }
     }
 
-    chunk_mgr.pending.retain(|&(cf, cg), _| {
+    // Prune distant custom Lod0 chunks so GPU memory remains strictly bounded
+    chunk_mgr.custom_cache.retain(|&(cf, cg), _| {
         let df = (cf.wrapping_sub(center_cf) as i64).abs();
         let dg = (cg.wrapping_sub(center_cg) as i64).abs();
-        df <= CHUNK_RADIUS_Y + 1 && dg <= CHUNK_RADIUS_Z + 1
+        df <= 2 && dg <= 2
+    });
+    chunk_mgr.pending_custom.retain(|&(cf, cg), _| {
+        let df = (cf.wrapping_sub(center_cf) as i64).abs();
+        let dg = (cg.wrapping_sub(center_cg) as i64).abs();
+        df <= 2 && dg <= 2
     });
 
     let floor_dist_min = player.floor.dist_from_min();
     let floor_dist_max = player.floor.dist_from_max();
     let gal_dist_min = player.gallery.dist_from_min();
     let gal_dist_max = player.gallery.dist_from_max();
+    let pool = AsyncComputeTaskPool::get();
+    let cur_rev = chunk_mgr.custom_revision;
 
-    // 2. Queue missing chunks or LOD transitions off-thread on AsyncComputeTaskPool
-    let mut desired: Vec<(i64, u64, u64, u8, ChunkLod, ChunkBounds)> = Vec::new();
-    for df in -CHUNK_RADIUS_Y..=CHUNK_RADIUS_Y {
+    // 3. Update all 169 fixed grid slots in-place (zero spawns/despawns, zero builds during dives!)
+    let mut new_template_tasks: Vec<TemplateKey> = Vec::new();
+    let mut new_custom_tasks: Vec<((u64, u64), u8, ChunkBounds, Vec<LocalExaminedBook>)> =
+        Vec::new();
+
+    let ChunkManager {
+        slots,
+        templates,
+        pending_templates,
+        custom_cache,
+        pending_custom,
+        ..
+    } = &mut *chunk_mgr;
+
+    for slot in slots.iter_mut() {
+        let df = slot.df;
+        let dg = slot.dg;
+
         let rel_f_start = df * CHUNK_FLOORS - in_chunk_f;
         let rel_f_end = rel_f_start + CHUNK_FLOORS - 1;
-        if rel_f_start < 0 {
-            if let Some(d) = floor_dist_min {
-                if rel_f_start.unsigned_abs() > d {
-                    continue;
-                }
-            }
+        let out_y = (rel_f_start < 0
+            && floor_dist_min.is_some_and(|d| rel_f_start.unsigned_abs() > d))
+            || (rel_f_end > 0 && floor_dist_max.is_some_and(|d| (rel_f_end as u64) > d));
+
+        let rel_g_start = dg * CHUNK_GALLERIES - in_chunk_g;
+        let rel_g_end = rel_g_start + CHUNK_GALLERIES - 1;
+        let out_z = (rel_g_start < 0
+            && gal_dist_min.is_some_and(|d| rel_g_start.unsigned_abs() > d))
+            || (rel_g_end > 0 && gal_dist_max.is_some_and(|d| (rel_g_end as u64) > d));
+
+        let Ok((mut root_tf, mut root_vis)) = root_q.get_mut(slot.root) else {
+            continue;
+        };
+
+        if out_y || out_z {
+            *root_vis = Visibility::Hidden;
+            slot.visual = SlotVisual::Hidden;
+            continue;
         }
-        if rel_f_end > 0 {
-            if let Some(d) = floor_dist_max {
-                if (rel_f_end as u64) > d {
-                    continue;
-                }
-            }
-        }
-        let has_bottom = floor_dist_min.is_some_and(|d| {
-            rel_f_start <= 0 && rel_f_start.unsigned_abs() == d
-        });
+
+        let world_y = rel_f_start as f32 * FLOOR_HEIGHT;
+        let world_z = rel_g_start as f32 * GALLERY_LENGTH;
+        root_tf.translation = Vec3::new(0.0, world_y, world_z);
+
+        let has_bottom =
+            floor_dist_min.is_some_and(|d| rel_f_start <= 0 && rel_f_start.unsigned_abs() == d);
         let has_top = floor_dist_max.is_some_and(|d| rel_f_end >= 0 && (rel_f_end as u64) == d);
+        let has_north_end =
+            gal_dist_min.is_some_and(|d| rel_g_start <= 0 && rel_g_start.unsigned_abs() == d);
+        let has_south_end =
+            gal_dist_max.is_some_and(|d| rel_g_end >= 0 && (rel_g_end as u64) == d);
 
-        for dg in -CHUNK_RADIUS_Z..=CHUNK_RADIUS_Z {
-            let rel_g_start = dg * CHUNK_GALLERIES - in_chunk_g;
-            let rel_g_end = rel_g_start + CHUNK_GALLERIES - 1;
-            if rel_g_start < 0 {
-                if let Some(d) = gal_dist_min {
-                    if rel_g_start.unsigned_abs() > d {
-                        continue;
-                    }
-                }
-            }
-            if rel_g_end > 0 {
-                if let Some(d) = gal_dist_max {
-                    if (rel_g_end as u64) > d {
-                        continue;
-                    }
-                }
-            }
-            let has_north_end = gal_dist_min.is_some_and(|d| {
-                rel_g_start <= 0 && rel_g_start.unsigned_abs() == d
-            });
-            let has_south_end =
-                gal_dist_max.is_some_and(|d| rel_g_end >= 0 && (rel_g_end as u64) == d);
+        let lod = if (df == 0 && dg.abs() <= 1) || (df.abs() == 1 && dg == 0) {
+            ChunkLod::Lod0
+        } else if df.abs() <= 2 && dg.abs() <= 2 {
+            ChunkLod::Lod1
+        } else {
+            ChunkLod::Lod2
+        };
 
+        let gal_mod5 = ((center_chunk_gal_mod5 as i64 + dg * CHUNK_GALLERIES).rem_euclid(5)) as u8;
+        let bounds = ChunkBounds {
+            has_bottom,
+            has_top,
+            has_north_end,
+            has_south_end,
+        };
+        let tk = TemplateKey::canonical(gal_mod5, lod, bounds);
+
+        // Check if this nearby Lod0 chunk has examined or missing books needing a custom mesh
+        let mut handled_custom = false;
+        if lod == ChunkLod::Lod0 {
             let cf = center_cf.wrapping_add(df as u64);
             let cg = center_cg.wrapping_add(dg as u64);
-            let lod = if (df == 0 && dg.abs() <= 1) || (df.abs() == 1 && dg == 0) {
-                ChunkLod::Lod0
-            } else if df.abs() <= 2 && dg.abs() <= 2 {
-                ChunkLod::Lod1
-            } else {
-                ChunkLod::Lod2
-            };
-            let key = (cf, cg);
-            let is_dirty = chunk_mgr.dirty.contains(&key);
-            let needs_spawn = match chunk_mgr.loaded.get(&key) {
-                None => true,
-                Some(rec) => rec.lod != lod || is_dirty,
-            };
-            if needs_spawn && !chunk_mgr.pending.contains_key(&key) {
-                let dist_score = df * df * 2 + dg * dg;
-                let gal_mod5 =
-                    ((center_chunk_gal_mod5 as i64 + dg * CHUNK_GALLERIES).rem_euclid(5)) as u8;
-                let bounds = ChunkBounds {
-                    has_bottom,
-                    has_top,
-                    has_north_end,
-                    has_south_end,
-                };
-                desired.push((dist_score, cf, cg, gal_mod5, lod, bounds));
-            }
-        }
-    }
-
-    desired.sort_by_key(|(dist, _, _, _, _, _)| *dist);
-    let pool = AsyncComputeTaskPool::get();
-    let max_in_flight = 24usize;
-
-    for (_, cf, cg, gal_mod5, lod, bounds) in desired {
-        if chunk_mgr.pending.len() >= max_in_flight {
-            break;
-        }
-        let key = (cf, cg);
-        chunk_mgr.dirty.remove(&key);
-
-        let local_examined = if lod == ChunkLod::Lod0 {
-            daily_examined.snapshot_for_chunk(
+            let local_examined = daily_examined.snapshot_for_chunk(
                 cf,
                 cg,
                 &player.floor,
                 &player.gallery,
                 &session.save.in_hand,
                 &session.save.satchel,
-            )
-        } else {
-            Vec::new()
-        };
-
-        let task = pool.spawn(async move {
-            build_chunk_data(cf, cg, gal_mod5, lod, bounds, &local_examined)
-        });
-        chunk_mgr.pending.insert(key, (lod, task));
-    }
-
-    // 3. Poll finished background tasks and upload up to 10 chunks per frame
-    let mut finished_keys: Vec<(u64, u64)> = Vec::new();
-    let mut finished_data: Vec<BuiltChunkData> = Vec::new();
-    let max_uploads_per_frame = 10usize;
-
-    for (&key, (_, task)) in chunk_mgr.pending.iter_mut() {
-        if finished_data.len() >= max_uploads_per_frame {
-            break;
-        }
-        if let Some(built) = block_on(poll_once(task)) {
-            finished_keys.push(key);
-            finished_data.push(built);
-        }
-    }
-
-    for key in finished_keys {
-        chunk_mgr.pending.remove(&key);
-    }
-
-    for built in finished_data {
-        let key = (built.chunk_floor_low64, built.chunk_gallery_low64);
-        if let Some(old) = chunk_mgr.loaded.remove(&key) {
-            commands.entity(old.entity).despawn_recursive();
-        }
-
-        let df_chunk = built.chunk_floor_low64.wrapping_sub(center_cf) as i64;
-        let dg_chunk = built.chunk_gallery_low64.wrapping_sub(center_cg) as i64;
-        let world_y = (df_chunk * CHUNK_FLOORS - in_chunk_f) as f32 * FLOOR_HEIGHT;
-        let world_z = (dg_chunk * CHUNK_GALLERIES - in_chunk_g) as f32 * GALLERY_LENGTH;
-
-        let has_warm = built.warm_glow_mesh.count_vertices() > 0;
-        let matte_h = meshes.add(built.matte_mesh);
-        let metal_h = meshes.add(built.metal_mesh);
-        let books_h = meshes.add(built.books_mesh);
-        let bulbs_h = meshes.add(built.overhead_bulbs_mesh);
-        let warm_h = if has_warm {
-            Some(meshes.add(built.warm_glow_mesh))
-        } else {
-            None
-        };
-
-        let root_entity = commands
-            .spawn((
-                Transform::from_xyz(0.0, world_y, world_z),
-                Visibility::default(),
-                ChunkEntity {
-                    chunk_floor_low64: built.chunk_floor_low64,
-                    chunk_gallery_low64: built.chunk_gallery_low64,
-                },
-            ))
-            .with_children(|parent| {
-                parent.spawn((Mesh3d(matte_h), MeshMaterial3d(mats.matte.clone())));
-                parent.spawn((Mesh3d(metal_h), MeshMaterial3d(mats.metal.clone())));
-                parent.spawn((Mesh3d(books_h), MeshMaterial3d(mats.books.clone())));
-                parent.spawn((Mesh3d(bulbs_h), MeshMaterial3d(mats.overhead_bulbs.clone())));
-                if let Some(wh) = warm_h {
-                    parent.spawn((Mesh3d(wh), MeshMaterial3d(mats.warm_glow.clone())));
+            );
+            if !local_examined.is_empty() {
+                let target_vis = SlotVisual::Custom {
+                    chunk_floor_low64: cf,
+                    chunk_gallery_low64: cg,
+                    revision: cur_rev,
+                };
+                if slot.visual == target_vis {
+                    *root_vis = Visibility::Visible;
+                    handled_custom = true;
+                } else if let Some((rev, handles)) = custom_cache.get(&(cf, cg)) {
+                    if *rev == cur_rev {
+                        apply_handles_to_slot(slot, handles, &mut mesh_q);
+                        slot.visual = target_vis;
+                        *root_vis = Visibility::Visible;
+                        handled_custom = true;
+                    }
                 }
-            })
-            .id();
+                if !handled_custom && !pending_custom.contains_key(&(cf, cg)) {
+                    new_custom_tasks.push(((cf, cg), gal_mod5, bounds, local_examined));
+                }
+            }
+        }
 
-        chunk_mgr.loaded.insert(
-            key,
-            LoadedChunkRecord {
-                entity: root_entity,
-                lod: built.lod,
-            },
-        );
+        if handled_custom {
+            continue;
+        }
+
+        // Standard template path (100% cache hit during diving!)
+        if slot.visual == SlotVisual::Template(tk) {
+            *root_vis = Visibility::Visible;
+            continue;
+        }
+
+        if let Some(handles) = templates.get(&tk) {
+            apply_handles_to_slot(slot, handles, &mut mesh_q);
+            slot.visual = SlotVisual::Template(tk);
+            *root_vis = Visibility::Visible;
+        } else {
+            if !pending_templates.contains_key(&tk) && !new_template_tasks.contains(&tk) {
+                new_template_tasks.push(tk);
+            }
+            // Fall back to cached interior template of same LOD until boundary template finishes (~1ms)
+            let fallback_tk = TemplateKey::canonical(gal_mod5, lod, ChunkBounds::default());
+            if let Some(handles) = templates.get(&fallback_tk) {
+                if slot.visual != SlotVisual::Template(fallback_tk) {
+                    apply_handles_to_slot(slot, handles, &mut mesh_q);
+                    slot.visual = SlotVisual::Template(fallback_tk);
+                }
+                *root_vis = Visibility::Visible;
+            } else {
+                *root_vis = Visibility::Hidden;
+            }
+        }
+    }
+
+    for tk in new_template_tasks {
+        let task = pool.spawn(async move {
+            build_chunk_data(tk.gallery_base_mod5, tk.lod, tk.bounds, &[])
+        });
+        chunk_mgr.pending_templates.insert(tk, task);
+    }
+
+    for (key, gal_mod5, bounds, local_examined) in new_custom_tasks {
+        let task = pool.spawn(async move {
+            build_chunk_data(gal_mod5, ChunkLod::Lod0, bounds, &local_examined)
+        });
+        chunk_mgr.pending_custom.insert(key, (cur_rev, task));
     }
 }
 

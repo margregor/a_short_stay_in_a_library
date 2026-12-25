@@ -19,14 +19,14 @@ pub const CHUNK_RADIUS_Y: i64 = 6;
 pub const UNIFORM_BOOK_COLOR: [f32; 3] = [0.30, 0.14, 0.11];
 const UNIFORM_BOOK_LOD_COLOR: [f32; 3] = [0.27, 0.125, 0.098];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChunkLod {
     Lod0,
     Lod1,
     Lod2,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ChunkBounds {
     /// True if local_floor == 0 is the solid bottom floor (floor 0).
     pub has_bottom: bool,
@@ -51,9 +51,6 @@ pub struct LocalExaminedBook {
 }
 
 pub struct BuiltChunkData {
-    pub chunk_floor_low64: u64,
-    pub chunk_gallery_low64: u64,
-    pub lod: ChunkLod,
     pub matte_mesh: Mesh,
     pub metal_mesh: Mesh,
     pub books_mesh: Mesh,
@@ -243,8 +240,6 @@ impl MeshAccum {
 }
 
 pub fn build_chunk_data(
-    chunk_floor_low64: u64,
-    chunk_gallery_low64: u64,
     gallery_base_mod5: u8,
     lod: ChunkLod,
     bounds: ChunkBounds,
@@ -252,22 +247,13 @@ pub fn build_chunk_data(
 ) -> BuiltChunkData {
     match lod {
         ChunkLod::Lod0 => build_lod0_or_lod1(
-            chunk_floor_low64,
-            chunk_gallery_low64,
             gallery_base_mod5,
             ChunkLod::Lod0,
             bounds,
             local_examined,
         ),
-        ChunkLod::Lod1 => build_lod0_or_lod1(
-            chunk_floor_low64,
-            chunk_gallery_low64,
-            gallery_base_mod5,
-            ChunkLod::Lod1,
-            bounds,
-            &[],
-        ),
-        ChunkLod::Lod2 => build_lod2(chunk_floor_low64, chunk_gallery_low64, bounds),
+        ChunkLod::Lod1 => build_lod0_or_lod1(gallery_base_mod5, ChunkLod::Lod1, bounds, &[]),
+        ChunkLod::Lod2 => build_lod2(bounds),
     }
 }
 
@@ -311,11 +297,7 @@ fn push_end_wall(matte: &mut MeshAccum, y_base: f32, z_wall_center: f32, inward_
     );
 }
 
-fn build_lod2(
-    chunk_floor_low64: u64,
-    chunk_gallery_low64: u64,
-    bounds: ChunkBounds,
-) -> BuiltChunkData {
+fn build_lod2(bounds: ChunkBounds) -> BuiltChunkData {
     let mut matte = MeshAccum::with_capacity(112);
     let mut metal = MeshAccum::with_capacity(32);
     let mut books = MeshAccum::with_capacity(32);
@@ -402,9 +384,6 @@ fn build_lod2(
     }
 
     BuiltChunkData {
-        chunk_floor_low64,
-        chunk_gallery_low64,
-        lod: ChunkLod::Lod2,
         matte_mesh: matte.into_mesh(),
         metal_mesh: metal.into_mesh(),
         books_mesh: books.into_mesh(),
@@ -414,8 +393,6 @@ fn build_lod2(
 }
 
 fn build_lod0_or_lod1(
-    chunk_floor_low64: u64,
-    chunk_gallery_low64: u64,
     gallery_base_mod5: u8,
     lod: ChunkLod,
     bounds: ChunkBounds,
@@ -692,9 +669,6 @@ fn build_lod0_or_lod1(
     }
 
     BuiltChunkData {
-        chunk_floor_low64,
-        chunk_gallery_low64,
-        lod,
         matte_mesh: matte.into_mesh(),
         metal_mesh: metal.into_mesh(),
         books_mesh: books.into_mesh(),
