@@ -41,6 +41,120 @@ impl LibraryAxis {
         }
     }
 
+    /// Maximum valid coordinate: M - 1 = (5 × 2^3,186,880) - 1.
+    /// Has mod5 == 4 and in_chunk_offset == 3 (the top/south boundary of the final 4-unit chunk).
+    pub fn max_value() -> Self {
+        Self {
+            limbs: vec![u64::MAX; AXIS_LIMBS].into_boxed_slice().try_into().unwrap(),
+            top_mod5: 4,
+            mod5: 4,
+        }
+    }
+
+    /// Deep interior midpoint near M / 2 (~2.5 × 2^3,186,880), aligned to a Kiosk (mod5 == 0).
+    pub fn midpoint_kiosk() -> Self {
+        let mut raw = vec![0u64; AXIS_LIMBS];
+        raw[AXIS_LIMBS - 1] = 1u64 << 63;
+        let boxed: Box<[u64; AXIS_LIMBS]> = raw.into_boxed_slice().try_into().unwrap();
+        let top_mod5 = 2u8;
+        let mod5 = compute_mod5(&boxed, top_mod5);
+        let mut axis = Self {
+            limbs: boxed,
+            top_mod5,
+            mod5,
+        };
+        // Shift by 0..4 so mod5 == 0 (a Kiosk gallery with stairs, Return Slot & sleeping room).
+        let rem = (5 - axis.mod5) % 5;
+        if rem > 0 {
+            axis.add_i64(rem as i64);
+        }
+        axis
+    }
+
+    /// O(1) fast-path check returning exact distance from 0 if within u64 range, else None.
+    #[inline]
+    pub fn dist_from_min(&self) -> Option<u64> {
+        if self.top_mod5 != 0 || self.limbs[1] != 0 || self.limbs[AXIS_LIMBS - 1] != 0 {
+            return None;
+        }
+        if self.limbs[2..AXIS_LIMBS - 1].iter().all(|&l| l == 0) {
+            Some(self.limbs[0])
+        } else {
+            None
+        }
+    }
+
+    /// O(1) fast-path check returning exact distance from MAX if within u64 range, else None.
+    #[inline]
+    pub fn dist_from_max(&self) -> Option<u64> {
+        if self.top_mod5 != 4
+            || self.limbs[1] != u64::MAX
+            || self.limbs[AXIS_LIMBS - 1] != u64::MAX
+        {
+            return None;
+        }
+        if self.limbs[2..AXIS_LIMBS - 1].iter().all(|&l| l == u64::MAX) {
+            Some(u64::MAX - self.limbs[0])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn is_min(&self) -> bool {
+        self.limbs[0] == 0 && self.dist_from_min() == Some(0)
+    }
+
+    #[inline]
+    pub fn is_max(&self) -> bool {
+        self.limbs[0] == u64::MAX && self.dist_from_max() == Some(0)
+    }
+
+    /// Returns true if `self + delta` stays strictly inside `[0, MAX]` without wrapping.
+    #[inline]
+    pub fn is_valid_offset(&self, delta: i64) -> bool {
+        if delta > 0 {
+            if let Some(d) = self.dist_from_max() {
+                return (delta as u64) <= d;
+            }
+            true
+        } else if delta < 0 {
+            if let Some(d) = self.dist_from_min() {
+                return delta.unsigned_abs() <= d;
+            }
+            true
+        } else {
+            true
+        }
+    }
+
+    /// Adds a signed 64-bit delta clamped strictly to `[0, MAX]` (never wraps across boundaries).
+    /// Returns the actual signed delta applied.
+    pub fn saturating_add_i64(&mut self, delta: i64) -> i64 {
+        if delta > 0 {
+            if let Some(d) = self.dist_from_max() {
+                let actual = (delta as u64).min(d) as i64;
+                self.add_i64(actual);
+                return actual;
+            }
+        } else if delta < 0 {
+            if let Some(d) = self.dist_from_min() {
+                let actual = -(delta.unsigned_abs().min(d) as i64);
+                self.add_i64(actual);
+                return actual;
+            }
+        }
+        self.add_i64(delta);
+        delta
+    }
+
+    pub fn checked_with_offset(&self, delta: i64) -> Option<Self> {
+        if !self.is_valid_offset(delta) {
+            return None;
+        }
+        Some(self.with_offset(delta))
+    }
+
     pub fn from_seed_full_entropy(rng: &mut SeededRng) -> Self {
         let mut raw = vec![0u64; AXIS_LIMBS];
         for limb in &mut raw {

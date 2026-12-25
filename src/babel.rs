@@ -11,6 +11,7 @@ pub struct BookAppearance {
     pub spine_bytes: [u8; 16],
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SubmissionMismatch {
     pub page: usize,
@@ -20,6 +21,7 @@ pub struct SubmissionMismatch {
     pub found_char: char,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SubmissionResult {
     pub is_match: bool,

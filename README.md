@@ -5,11 +5,12 @@ A native minimalist first-person 3D procedural Library of Babel exploration game
 ## Architecture & Features
 
 - **Zero-Stutter Multithreaded Chunk Streaming & 3-Tier LODs**: Chunks (`4` floors × `4` galleries) build vertex-colored 3D meshes off the main thread on Bevy's `AsyncComputeTaskPool` across 3 LOD tiers (`Lod0` full 3D books, `Lod1` bookcase fronts, `Lod2` architecture silhouette) with VSync + `refresh_rate - 1` frame pacing.
-- **Massive Render Distance & Uniform Books**: Renders **52 vertical floors** (26 above, 26 below) and **520 meters** of corridors with physically identical books (differing only in content; examined books slide 4cm outward and reset every morning).
-- **Technically Possible Full-Babel Coordinates & Strictly Static State**: Every floor and gallery axis is a fixed-size **3,186,880-bit** (`5 × 2^3,186,880`) wrapping integer (`src/coord.rs`) whose 2D space strictly exceeds all $29^{1,312,000}$ possible 410-page books. No counters can ever overflow, no floor/gallery numbers are shown on the HUD, and saves use a constant-size binary format (`save.bin`).
+- **Massive Render Distance & Uniform Books**: Renders **52 vertical floors** (26 above, 26 below) and **520 meters** of corridors with physically identical books (differing only in content; examined books slide 4cm outward, taken/dropped books physically disappear from their shelf, and shelves reset every morning).
+- **Technically Possible Full-Babel Coordinates, Physical Boundaries & Strictly Static State**: Every floor and gallery axis spans `[0, 5 × 2^3,186,880 - 1]` (`src/coord.rs`) whose 2D space strictly exceeds all $29^{1,312,000}$ possible 410-page books. The Library is finite with a **solid bottom floor** (spanning the entire 28m chasm), a **solid top ceiling** where stairs terminate, and **monolithic North/South end walls**. No counters can ever overflow, no floor/gallery numbers are shown on the HUD, and saves use a constant-size binary format (`save.bin`).
 - **Pregenerated 410-Page Life Story**: Deterministically generates a unique 10-chapter biography formatted strictly to **410 pages × 40 lines × 80 characters = 1,312,000 characters** using only the 29-symbol Library alphabet (`a–z`, space, comma, period), placed at a full-entropy coordinate inside the Library.
-- **Pure Solitude, Bright Day/Night Cycle & Multi-Bed Dormitories**: Bright overhead daylight dims into dark night (`22:00–05:30`), with time of day wrapped modulo 24h. Every 5th gallery opens into a vestibule with a **Return Slot**, a **walkable 180° switchback staircase**, and an enclosed **Sleeping Room** with four beds (sleep anytime: dark skips to bright morning `06:30`, bright sleeps 8 hours; examined shelves reset each morning).
-- **Wide 28m Chasm, Aerial Steering & Fall Damage**: No bridges exist. Leap over the railing (`F` / `Space`), steer across the 28-meter chasm with `WASD`, and dive faster with `Shift`. Lethal falls kill you on impact, fast-forwarding time to the next morning (`06:30`) where you wake whole right where you landed.
+- **Pure Solitude, Real-Time Analog Clocks & Multi-Bed Dormitories**: Bright overhead daylight runs at **1:1 real-time speed** and dims into dark night (`22:00–05:30`). There is no digital clock, wing label, or bottom interact prompt on the HUD (and the FPS counter is off by default, toggleable in the pause menu). Every 5th gallery opens into a vestibule with a **Return Slot** topped by a live **3D analog wall clock**, a **walkable 180° switchback staircase**, and an enclosed **Sleeping Room** with four beds (sleeping always wakes you at **06:30** the next morning and resets the shelves).
+- **Minimal Diegetic Interaction & Centered Book Reader**: Books, beds, and Return Slots highlight cleanly when aimed at. Opening a book displays only the centered 40×80 page content and page number; click the left or right half of the page to turn pages, or press `T` (or Right Click on a shelf book) to take a volume into your satchel. All controls are rebindable from the Pause menu.
+- **Wide 28m Chasm, Normal Jumping, Aerial Steering & Fall Damage**: No bridges exist. Jump normally anywhere with `Space` (jump cleanly over the railing into the chasm), steer across the 28-meter chasm with `WASD`, dive faster with `Shift`, and open the pause menu anytime with `Esc` even mid-fall. Lethal falls kill you on impact, waking you whole at `06:30` right where you landed.
 - **Native Cursor Lock**: Closing any book (`E` / `Esc`) immediately returns seamless mouse look with zero extra click; pressing the Windows key or unfocusing immediately unlocks the cursor.
 
 ## Run Locally
@@ -24,18 +25,29 @@ Or for maximum performance:
 cargo run --release
 ```
 
+Spawn directly at a physical boundary when starting a new game (`bottom`, `top`, `north`, `south`, `west`, `east`, or any combination):
+
+```bash
+cargo run --release -- --spawn bottom
+cargo run --release -- --spawn top
+cargo run --release -- --spawn north
+cargo run --release -- --spawn south
+cargo run --release -- --spawn bottom,north
+```
+
 ## Tests
 
 ```bash
 cargo test
 ```
 
-## Controls
+## Controls (All Rebindable in Pause Menu)
 
 - **WASD / Arrows**: Walk, climb/descend stairs, or steer horizontally across the chasm while falling
 - **Shift**: Brisk walk, or tuck into a faster dive while falling
 - **Mouse**: Look around
-- **E / Left Click**: Open targeted book, sleep in a dormitory bed, or use the Return Slot (`E` also closes books)
-- **F / Space** (at railing): Leap into the chasm · **Space / E** (near a wall while falling): Grab railing / impact balcony
-- **J**: Memories & Ledger
-- **Esc**: Pause Menu, Archive Verification & `.txt` export, Coordinate Oracle
+- **E / Left Click**: Open highlighted book, sleep in a bed, drop a held book straight into the Return Slot (or open slot if empty), turn book pages, or **drop a held book into the chasm** when standing at the edge or falling
+- **T / Right Click**: Take a shelf book into your hands, stow a held book into your satchel (Right Click anywhere), return a book while reading (`T`), or close a book while reading (Right Click)
+- **Space**: Jump normally (stand on or jump over railings into the chasm)
+- **J**: Memories & Satchel
+- **Esc**: Pause Menu (works while falling), Keybindings, FPS Counter toggle, Archive Verification & `.txt` export, Coordinate Oracle

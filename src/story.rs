@@ -1,9 +1,8 @@
 use crate::constants::{
-    sanitize_to_alphabet, ALPHABET, CHARS_PER_BOOK, CHARS_PER_LINE, CHARS_PER_PAGE,
-    LINES_PER_PAGE, PAGES_PER_BOOK,
+    sanitize_to_alphabet, CHARS_PER_BOOK, CHARS_PER_LINE, CHARS_PER_PAGE, LINES_PER_PAGE,
+    PAGES_PER_BOOK,
 };
 use crate::prng::SeededRng;
-use std::collections::HashSet;
 
 const TOTAL_LINES: usize = PAGES_PER_BOOK * LINES_PER_PAGE; // 16,400
 
@@ -751,7 +750,7 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
     all_lines.push(blank_line());
 
     memories.push(MemoryAnchor {
-        era: "Page 1 · Title & Birth".to_string(),
+        era: "Page 1 - Title & Birth".to_string(),
         page_number: 1,
         title: format!("Birth in {}", profile.town),
         excerpt: opening_para.chars().take(210).collect(),
@@ -801,7 +800,7 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
                     captured_mem = true;
                     let page_num = ((all_lines.len() / LINES_PER_PAGE) + 1).min(PAGES_PER_BOOK);
                     memories.push(MemoryAnchor {
-                        era: format!("Chapter {} · {}", c_idx + 1, ch.title),
+                        era: format!("Chapter {} - {}", c_idx + 1, ch.title),
                         page_number: page_num,
                         title: format!("Age {age} ({})", profile.birth_year + age),
                         excerpt: sanitize_to_alphabet(&para).chars().take(210).collect(),
@@ -834,7 +833,7 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
 
     let final_page_start = ((all_lines.len() / LINES_PER_PAGE) + 1).min(PAGES_PER_BOOK);
     memories.push(MemoryAnchor {
-        era: format!("Page {final_page_start} · The Last Afternoon"),
+        era: format!("Page {final_page_start} - The Last Afternoon"),
         page_number: final_page_start,
         title: format!("The Final Breath ({})", profile.death_year),
         excerpt: sanitize_to_alphabet(&final_lines[..final_lines.len().min(4)].join(" "))
@@ -880,7 +879,10 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
     }
 }
 
+#[cfg(test)]
 pub fn verify_life_story(story: &LifeStory) -> LifeStoryVerification {
+    use crate::constants::ALPHABET;
+    use std::collections::HashSet;
     let mut allowed = [false; 256];
     for &b in ALPHABET {
         allowed[b as usize] = true;

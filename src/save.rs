@@ -11,7 +11,7 @@ pub const START_MORNING_SECONDS: f32 = 8.0 * 3600.0; // 08:00
 pub const SAVE_FILE_PATH: &str = "save.bin";
 
 const SAVE_MAGIC: &[u8; 4] = b"SSIL";
-const SAVE_VERSION: u32 = 3;
+const SAVE_VERSION: u32 = 4;
 
 /// Fixed-size binary byte count on disk — strictly constant forever regardless of search duration!
 pub const STATIC_SAVE_FILE_BYTES: usize = 4 // magic
@@ -22,6 +22,7 @@ pub const STATIC_SAVE_FILE_BYTES: usize = 4 // magic
     + 2 * AXIS_BYTE_LEN + 1 + 16 // player position (floor, gallery, wing, local_x/z/yaw/pitch)
     + 4 // time_of_day_seconds
     + 1 // has_won
+    + (1 + 17 + 2 * AXIS_BYTE_LEN + 4) // 1 fixed in-hand slot
     + MAX_SATCHEL_SIZE * (1 + 17 + 2 * AXIS_BYTE_LEN + 4); // 6 fixed satchel slots
 
 /// Stack-allocated fixed-capacity ASCII string (Copy, zero heap allocation).
@@ -69,6 +70,99 @@ pub struct SatchelBook {
     pub spine_text: FixedStr<16>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnVertical {
+    #[default]
+    Center,
+    Bottom,
+    Top,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnCorridor {
+    #[default]
+    Center,
+    North,
+    South,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, bevy::prelude::Resource)]
+pub struct SpawnPreset {
+    pub vertical: SpawnVertical,
+    pub corridor: SpawnCorridor,
+    pub wing: Option<Wing>,
+}
+
+impl SpawnPreset {
+    pub fn is_default(&self) -> bool {
+        self.vertical == SpawnVertical::Center
+            && self.corridor == SpawnCorridor::Center
+            && self.wing.is_none()
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        match self.vertical {
+            SpawnVertical::Bottom => parts.push("Bottom Floor"),
+            SpawnVertical::Top => parts.push("Top Floor"),
+            SpawnVertical::Center => {}
+        }
+        match self.corridor {
+            SpawnCorridor::North => parts.push("North End Wall"),
+            SpawnCorridor::South => parts.push("South End Wall"),
+            SpawnCorridor::Center => {}
+        }
+        if let Some(w) = self.wing {
+            parts.push(match w {
+                Wing::West => "West Wing",
+                Wing::East => "East Wing",
+            });
+        }
+        if parts.is_empty() {
+            "Library Interior".to_string()
+        } else {
+            parts.join(" | ")
+        }
+    }
+
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let normalized = spec
+            .trim()
+            .to_ascii_lowercase()
+            .replace("north-end", "north")
+            .replace("south-end", "south")
+            .replace("west-wing", "west")
+            .replace("east-wing", "east");
+
+        let mut preset = Self::default();
+        let mut any = false;
+        for token in normalized
+            .split(|c| matches!(c, ',' | '+' | '-' | '/' | ' '))
+            .filter(|s| !s.is_empty())
+        {
+            any = true;
+            match token {
+                "center" | "middle" | "default" => {}
+                "bottom" | "floor0" => preset.vertical = SpawnVertical::Bottom,
+                "top" | "ceiling" | "roof" => preset.vertical = SpawnVertical::Top,
+                "north" | "n" => preset.corridor = SpawnCorridor::North,
+                "south" | "s" => preset.corridor = SpawnCorridor::South,
+                "west" | "w" => preset.wing = Some(Wing::West),
+                "east" | "e" => preset.wing = Some(Wing::East),
+                other => {
+                    return Err(format!(
+                        "Unknown --spawn token '{other}'. Valid values: bottom, top, north, south, west, east, center (combinable, e.g. --spawn bottom,north)"
+                    ));
+                }
+            }
+        }
+        if !any {
+            return Err("Empty --spawn value. Valid values: bottom, top, north, south, west, east, center".to_string());
+        }
+        Ok(preset)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SavedPosition {
     pub floor: LibraryAxis,
@@ -78,6 +172,44 @@ pub struct SavedPosition {
     pub local_z: f32,
     pub yaw: f32,
     pub pitch: f32,
+}
+
+impl SavedPosition {
+    pub fn from_spawn_preset(preset: SpawnPreset) -> Self {
+        let floor = match preset.vertical {
+            SpawnVertical::Center => LibraryAxis::midpoint_kiosk(),
+            SpawnVertical::Bottom => LibraryAxis::zero(),
+            SpawnVertical::Top => LibraryAxis::max_value(),
+        };
+        let gallery = match preset.corridor {
+            SpawnCorridor::Center => LibraryAxis::midpoint_kiosk(),
+            SpawnCorridor::North => LibraryAxis::zero(),
+            SpawnCorridor::South => LibraryAxis::max_value(),
+        };
+        let wing = preset.wing.unwrap_or(Wing::West);
+        let local_x = wing.sign() * 16.2;
+
+        // Face directly toward whichever boundary the player asked to inspect!
+        let (local_z, yaw, pitch) = match preset.corridor {
+            SpawnCorridor::North => (1.8, 0.0, 0.0),
+            SpawnCorridor::South => (-1.8, std::f32::consts::PI, 0.0),
+            SpawnCorridor::Center => match preset.vertical {
+                SpawnVertical::Bottom => (1.8, -wing.sign() * 1.1, 0.22),
+                SpawnVertical::Top => (1.8, -wing.sign() * 1.1, 0.16),
+                SpawnVertical::Center => (1.8, 0.0, 0.0),
+            },
+        };
+
+        Self {
+            floor,
+            gallery,
+            wing,
+            local_x,
+            local_z,
+            yaw,
+            pitch,
+        }
+    }
 }
 
 /// Strictly static-size game state covering the entire 29^1,312,000 Library of Babel.
@@ -90,27 +222,32 @@ pub struct SaveData {
     pub position: SavedPosition,
     /// Strictly wrapped time of day in [0.0, 86400.0) — never overflows.
     pub time_of_day_seconds: f32,
+    /// Fixed single slot for the volume currently carried in the player's hands.
+    pub in_hand: Option<SatchelBook>,
     /// Fixed 6-slot satchel array.
     pub satchel: [Option<SatchelBook>; MAX_SATCHEL_SIZE],
     pub has_won: bool,
 }
 
 impl SaveData {
+    #[cfg(test)]
     pub fn new(world_seed: &str, custom_name: &str, target_address: BookAddress) -> Self {
+        Self::new_with_spawn(world_seed, custom_name, target_address, SpawnPreset::default())
+    }
+
+    pub fn new_with_spawn(
+        world_seed: &str,
+        custom_name: &str,
+        target_address: BookAddress,
+        spawn: SpawnPreset,
+    ) -> Self {
         Self {
             world_seed: FixedStr::from_str_trunc(world_seed),
             custom_name: FixedStr::from_str_trunc(custom_name),
             target_address,
-            position: SavedPosition {
-                floor: LibraryAxis::zero(),
-                gallery: LibraryAxis::zero(),
-                wing: Wing::West,
-                local_x: -16.2,
-                local_z: 1.8,
-                yaw: 0.0,
-                pitch: 0.0,
-            },
+            position: SavedPosition::from_spawn_preset(spawn),
             time_of_day_seconds: START_MORNING_SECONDS,
+            in_hand: None,
             satchel: std::array::from_fn(|_| None),
             has_won: false,
         }
@@ -118,12 +255,6 @@ impl SaveData {
 
     pub fn satchel_count(&self) -> usize {
         self.satchel.iter().filter(|s| s.is_some()).count()
-    }
-
-    pub fn is_in_satchel(&self, addr: &BookAddress) -> bool {
-        self.satchel
-            .iter()
-            .any(|slot| slot.as_ref().is_some_and(|b| &b.address == addr))
     }
 
     pub fn add_to_satchel(&mut self, book: SatchelBook) -> bool {
@@ -136,7 +267,45 @@ impl SaveData {
         false
     }
 
-    pub fn remove_from_satchel_by_addr(&mut self, addr: &BookAddress) -> bool {
+    /// Moves the currently held book into the satchel if there is room.
+    /// Returns `Ok(true)` if stowed, `Ok(false)` if hands were empty, or `Err(())` if satchel is full.
+    pub fn stow_hand_to_satchel(&mut self) -> Result<bool, ()> {
+        if self.in_hand.is_none() {
+            return Ok(false);
+        }
+        if self.satchel_count() >= MAX_SATCHEL_SIZE {
+            return Err(());
+        }
+        if let Some(book) = self.in_hand.take() {
+            let _ = self.add_to_satchel(book);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Takes a book into the player's hands, moving any previously held book into the satchel first.
+    pub fn take_into_hand(&mut self, book: SatchelBook) -> bool {
+        if self.in_hand.is_some() && self.stow_hand_to_satchel().is_err() {
+            return false;
+        }
+        self.in_hand = Some(book);
+        true
+    }
+
+    /// Swaps a satchel slot into the player's hands (stowing any currently held book into that slot).
+    pub fn equip_satchel_slot_to_hand(&mut self, idx: usize) -> bool {
+        if idx >= MAX_SATCHEL_SIZE || self.satchel[idx].is_none() {
+            return false;
+        }
+        std::mem::swap(&mut self.in_hand, &mut self.satchel[idx]);
+        true
+    }
+
+    pub fn remove_held_or_satchel_by_addr(&mut self, addr: &BookAddress) -> bool {
+        if self.in_hand.as_ref().is_some_and(|b| &b.address == addr) {
+            self.in_hand = None;
+            return true;
+        }
         for slot in &mut self.satchel {
             if slot.as_ref().is_some_and(|b| &b.address == addr) {
                 *slot = None;
@@ -150,11 +319,6 @@ impl SaveData {
         if idx < MAX_SATCHEL_SIZE {
             self.satchel[idx] = None;
         }
-    }
-
-    pub fn advance_time_of_day(&mut self, delta_seconds: f32) {
-        self.time_of_day_seconds =
-            (self.time_of_day_seconds + delta_seconds).rem_euclid(SECONDS_PER_DAY);
     }
 
     pub fn write_binary<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -178,16 +342,9 @@ impl SaveData {
 
         let zero_addr = BookAddress::zero();
         let empty_spine = FixedStr::<16>::from_str_trunc("");
+        write_opt_book(&self.in_hand, &zero_addr, &empty_spine, w)?;
         for slot in &self.satchel {
-            if let Some(b) = slot {
-                w.write_all(&[1u8])?;
-                b.spine_text.write_bytes(w)?;
-                write_book_address(&b.address, w)?;
-            } else {
-                w.write_all(&[0u8])?;
-                empty_spine.write_bytes(w)?;
-                write_book_address(&zero_addr, w)?;
-            }
+            write_opt_book(slot, &zero_addr, &empty_spine, w)?;
         }
         Ok(())
     }
@@ -220,18 +377,10 @@ impl SaveData {
         let mut won_b = [0u8; 1];
         r.read_exact(&mut won_b)?;
 
+        let in_hand = read_opt_book(r)?;
         let mut satchel: [Option<SatchelBook>; MAX_SATCHEL_SIZE] = std::array::from_fn(|_| None);
         for slot in &mut satchel {
-            let mut present = [0u8; 1];
-            r.read_exact(&mut present)?;
-            let spine_text = FixedStr::<16>::read_bytes(r)?;
-            let address = read_book_address(r)?;
-            if present[0] != 0 {
-                *slot = Some(SatchelBook {
-                    address,
-                    spine_text,
-                });
-            }
+            *slot = read_opt_book(r)?;
         }
 
         Ok(Self {
@@ -248,9 +397,43 @@ impl SaveData {
                 pitch,
             },
             time_of_day_seconds,
+            in_hand,
             satchel,
             has_won: won_b[0] != 0,
         })
+    }
+}
+
+fn write_opt_book<W: Write>(
+    slot: &Option<SatchelBook>,
+    zero_addr: &BookAddress,
+    empty_spine: &FixedStr<16>,
+    w: &mut W,
+) -> io::Result<()> {
+    if let Some(b) = slot {
+        w.write_all(&[1u8])?;
+        b.spine_text.write_bytes(w)?;
+        write_book_address(&b.address, w)?;
+    } else {
+        w.write_all(&[0u8])?;
+        empty_spine.write_bytes(w)?;
+        write_book_address(zero_addr, w)?;
+    }
+    Ok(())
+}
+
+fn read_opt_book<R: Read>(r: &mut R) -> io::Result<Option<SatchelBook>> {
+    let mut present = [0u8; 1];
+    r.read_exact(&mut present)?;
+    let spine_text = FixedStr::<16>::read_bytes(r)?;
+    let address = read_book_address(r)?;
+    if present[0] != 0 {
+        Ok(Some(SatchelBook {
+            address,
+            spine_text,
+        }))
+    } else {
+        Ok(None)
     }
 }
 
@@ -309,15 +492,10 @@ pub fn is_library_dark(time_of_day_seconds: f32) -> bool {
     get_daylight_factor(time_of_day_seconds) < 0.45
 }
 
+/// Sleeping in a dormitory bed always wakes you up at 06:30 the next morning,
+/// regardless of what time of day you went to sleep.
 pub fn compute_bed_wake_time(time_of_day_seconds: f32) -> (f32, bool) {
-    if is_library_dark(time_of_day_seconds) {
-        (MORNING_SECONDS, true)
-    } else {
-        (
-            (time_of_day_seconds + 8.0 * 3600.0).rem_euclid(SECONDS_PER_DAY),
-            false,
-        )
-    }
+    (MORNING_SECONDS, is_library_dark(time_of_day_seconds))
 }
 
 pub fn next_morning_time() -> f32 {

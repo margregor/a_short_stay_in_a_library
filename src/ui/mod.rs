@@ -1,18 +1,18 @@
 use crate::audio::AudioBank;
-use crate::babel::{BabelLibraryEngine, SubmissionResult};
+use crate::babel::BabelLibraryEngine;
 use crate::constants::{
-    split_page_lines, BookAddress, CHARS_PER_LINE, CHASM_HALF_WIDTH, LINES_PER_PAGE, PAGES_PER_BOOK,
+    split_page_lines, BookAddress, CHASM_HALF_WIDTH, EYE_HEIGHT, LINES_PER_PAGE, PAGES_PER_BOOK,
 };
 use crate::prng::generate_random_seed;
 use crate::save::{
-    delete_save_file, format_clock, is_library_dark, load_from_disk, save_to_disk_async, FixedStr,
-    SatchelBook, SaveData, MAX_SATCHEL_SIZE,
+    delete_save_file, load_from_disk, save_to_disk_async, FixedStr, SatchelBook, SaveData,
+    SpawnPreset, MAX_SATCHEL_SIZE,
 };
-use crate::story::{export_life_story_text, generate_life_story, verify_life_story};
-use crate::word_scanner::scan_accidental_words;
+use crate::settings::{key_to_name, ControlAction, KeyBindings, UserSettings, BINDABLE_KEYS};
+use crate::story::{export_life_story_text, generate_life_story};
 use crate::world::{
     sync_player_to_save, ChunkManager, CursorReleaseState, DailyExaminedBooks, FadeAction,
-    FadePhase, GameMode, GameSession, HoverTarget, PendingFadeAction, PlayerState,
+    FadePhase, FallingBookPool, GameMode, GameSession, HoverTarget, PendingFadeAction, PlayerState,
 };
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::keyboard::KeyboardInput;
@@ -34,13 +34,14 @@ pub struct BookReaderState {
     pub address: Option<BookAddress>,
     pub spine_bytes: [u8; 16],
     pub current_page: usize,
-    pub show_ruler: bool,
     pub dirty: bool,
 }
 
 #[derive(Resource, Default)]
 pub struct ReturnSlotState {
-    pub last_result: Option<(BookAddress, SubmissionResult)>,
+    /// Book currently falling down the brass chute (evaluated after it drops in).
+    pub pending_drop: Option<(BookAddress, String, f32)>,
+    pub last_outcome: Option<String>,
     pub dirty: bool,
 }
 
@@ -60,25 +61,16 @@ pub struct JournalUiState {
 #[derive(Resource, Default)]
 pub struct PauseUiState {
     pub show_coords: bool,
+    pub listening_for: Option<ControlAction>,
     pub dirty: bool,
 }
 
 #[derive(Component)]
 pub struct HudRoot;
 #[derive(Component)]
-pub struct HudCornerText;
-#[derive(Component)]
 pub struct HudFpsText;
 #[derive(Component)]
 pub struct HudCrosshair;
-#[derive(Component)]
-pub struct HudPromptText;
-#[derive(Component)]
-pub struct HudSubHintText;
-#[derive(Component)]
-pub struct HudFallTopText;
-#[derive(Component)]
-pub struct HudFallBottomText;
 #[derive(Component)]
 pub struct HudToastText;
 #[derive(Component)]
@@ -93,17 +85,21 @@ pub enum UiAction {
     ResumeSave,
     RerollSeed,
     BookPageDelta(i32),
-    BookPageSet(usize),
-    BookToggleRuler,
-    BookToggleSatchel,
-    BookExportTxt,
+    ExportArchiveTxt,
     CloseToPlay,
     SubmitSatchel(usize),
     ReadSatchel(usize),
+    HoldSatchel(usize),
+    ReadHand,
+    StowHand,
+    DropHand,
     JournalTab(JournalTab),
     DropSatchel(usize),
     ToggleMute,
+    ToggleShowFps,
     SensitivityDelta(f32),
+    StartRebind(ControlAction),
+    ResetControls,
     OpenArchive,
     ToggleRevealCoords,
     TeleportNearTarget,
@@ -139,23 +135,7 @@ pub fn setup_hud(mut commands: Commands) {
             HudRoot,
         ))
         .with_children(|root| {
-            // Top-left minimal Wing & 24h Clock ONLY (NO floor/gallery numbers!)
-            root.spawn((
-                Text::new(""),
-                TextFont {
-                    font_size: 13.0,
-                    ..default()
-                },
-                TextColor(Color::srgba(1.0, 0.97, 0.92, 0.86)),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(20.0),
-                    top: Val::Px(16.0),
-                    ..default()
-                },
-                HudCornerText,
-            ));
-
+            // Optional top-right FPS counter (off by default, toggleable in Pause menu)
             root.spawn((
                 Text::new(""),
                 TextFont {
@@ -195,96 +175,7 @@ pub fn setup_hud(mut commands: Commands) {
                 Node {
                     position_type: PositionType::Absolute,
                     width: Val::Percent(100.0),
-                    bottom: Val::Px(46.0),
-                    justify_content: JustifyContent::Center,
-                    ..default()
-                },
-                Visibility::Visible,
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 14.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(1.0, 0.96, 0.88)),
-                    HudPromptText,
-                ));
-            });
-
-            root.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(100.0),
-                    bottom: Val::Px(22.0),
-                    justify_content: JustifyContent::Center,
-                    ..default()
-                },
-                Visibility::Visible,
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 12.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgba(1.0, 0.90, 0.74, 0.80)),
-                    HudSubHintText,
-                ));
-            });
-
-            root.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(100.0),
                     top: Val::Px(32.0),
-                    justify_content: JustifyContent::Center,
-                    ..default()
-                },
-                Visibility::Visible,
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 14.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(1.0, 0.95, 0.85)),
-                    TextLayout::new_with_justify(JustifyText::Center),
-                    HudFallTopText,
-                ));
-            });
-
-            root.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(100.0),
-                    bottom: Val::Px(36.0),
-                    justify_content: JustifyContent::Center,
-                    ..default()
-                },
-                Visibility::Visible,
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 14.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(1.0, 0.94, 0.82)),
-                    HudFallBottomText,
-                ));
-            });
-
-            root.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: Val::Percent(100.0),
-                    top: Val::Px(74.0),
                     justify_content: JustifyContent::Center,
                     ..default()
                 },
@@ -321,29 +212,29 @@ pub fn update_hud_system(
     mode: Res<State<GameMode>>,
     player: Res<PlayerState>,
     session: Res<GameSession>,
+    settings: Res<UserSettings>,
     diagnostics: Res<DiagnosticsStore>,
     mut hud_vis: Query<&mut Visibility, With<HudRoot>>,
-    mut corner_q: Query<&mut Text, (With<HudCornerText>, Without<HudFpsText>, Without<HudPromptText>, Without<HudSubHintText>, Without<HudFallTopText>, Without<HudFallBottomText>, Without<HudToastText>)>,
-    mut fps_q: Query<&mut Text, (With<HudFpsText>, Without<HudCornerText>, Without<HudPromptText>, Without<HudSubHintText>, Without<HudFallTopText>, Without<HudFallBottomText>, Without<HudToastText>)>,
-    mut prompt_q: Query<&mut Text, (With<HudPromptText>, Without<HudCornerText>, Without<HudFpsText>, Without<HudSubHintText>, Without<HudFallTopText>, Without<HudFallBottomText>, Without<HudToastText>)>,
-    mut sub_q: Query<&mut Text, (With<HudSubHintText>, Without<HudCornerText>, Without<HudFpsText>, Without<HudPromptText>, Without<HudFallTopText>, Without<HudFallBottomText>, Without<HudToastText>)>,
-    mut fall_top_q: Query<&mut Text, (With<HudFallTopText>, Without<HudCornerText>, Without<HudFpsText>, Without<HudPromptText>, Without<HudSubHintText>, Without<HudFallBottomText>, Without<HudToastText>)>,
-    mut fall_bot_q: Query<&mut Text, (With<HudFallBottomText>, Without<HudCornerText>, Without<HudFpsText>, Without<HudPromptText>, Without<HudSubHintText>, Without<HudFallTopText>, Without<HudToastText>)>,
-    mut toast_q: Query<&mut Text, (With<HudToastText>, Without<HudCornerText>, Without<HudFpsText>, Without<HudPromptText>, Without<HudSubHintText>, Without<HudFallTopText>, Without<HudFallBottomText>)>,
+    mut fps_q: Query<&mut Text, (With<HudFpsText>, Without<HudToastText>)>,
+    mut toast_q: Query<&mut Text, (With<HudToastText>, Without<HudFpsText>)>,
     mut cross_q: Query<(&mut BackgroundColor, &mut Visibility), (With<HudCrosshair>, Without<HudRoot>)>,
     mut fade_q: Query<&mut BackgroundColor, (With<HudFadeOverlay>, Without<HudCrosshair>)>,
 ) {
     if let Ok(mut fps_text) = fps_q.get_single_mut() {
-        let fps = diagnostics
-            .get(&FrameTimeDiagnosticsPlugin::FPS)
-            .and_then(|d| d.smoothed());
-        let ms = diagnostics
-            .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
-            .and_then(|d| d.smoothed());
-        match (fps, ms) {
-            (Some(f), Some(m)) => fps_text.0 = format!("{:.0} FPS · {:.1} ms", f, m),
-            (Some(f), None) => fps_text.0 = format!("{:.0} FPS", f),
-            _ => {}
+        if settings.show_fps {
+            let fps = diagnostics
+                .get(&FrameTimeDiagnosticsPlugin::FPS)
+                .and_then(|d| d.smoothed());
+            let ms = diagnostics
+                .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+                .and_then(|d| d.smoothed());
+            match (fps, ms) {
+                (Some(f), Some(m)) => fps_text.0 = format!("{:.0} FPS | {:.1} ms", f, m),
+                (Some(f), None) => fps_text.0 = format!("{:.0} FPS", f),
+                _ => {}
+            }
+        } else if !fps_text.0.is_empty() {
+            fps_text.0.clear();
         }
     }
 
@@ -375,100 +266,69 @@ pub fn update_hud_system(
             .unwrap_or_default();
     }
 
-    if player.is_falling {
-        if let Ok(mut t) = corner_q.get_single_mut() {
-            t.0.clear();
-        }
-        if let Ok(mut t) = prompt_q.get_single_mut() {
-            t.0.clear();
-        }
-        if let Ok(mut t) = sub_q.get_single_mut() {
-            t.0.clear();
-        }
-        if let Ok((_, mut vis)) = cross_q.get_single_mut() {
+    if let Ok((mut bg, mut vis)) = cross_q.get_single_mut() {
+        if player.is_falling {
             *vis = Visibility::Hidden;
-        }
-        let dist_w = (player.local_x + CHASM_HALF_WIDTH).max(0.0).round() as i32;
-        let dist_e = (CHASM_HALF_WIDTH - player.local_x).max(0.0).round() as i32;
-        if let Ok(mut t) = fall_top_q.get_single_mut() {
-            t.0 = format!("West {}m · East {}m", dist_w, dist_e);
-        }
-        if let Ok(mut t) = fall_bot_q.get_single_mut() {
-            t.0 = match player.grabbable_edge() {
-                Some(w) if player.is_fall_fatal() => {
-                    format!("[Space / E] Impact {} balcony (fatal)", w.name())
-                }
-                Some(w) => format!("[Space / E] Grab {} railing", w.name()),
-                None => "WASD steer · Shift dive".to_string(),
+        } else {
+            *vis = Visibility::Visible;
+            bg.0 = if player.hover.is_some() {
+                Color::srgb(1.0, 0.82, 0.45)
+            } else {
+                Color::srgba(1.0, 0.98, 0.93, 0.72)
             };
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tick_return_slot_drop_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    mode: Res<State<GameMode>>,
+    mut next_mode: ResMut<NextState<GameMode>>,
+    player: Res<PlayerState>,
+    mut session: ResMut<GameSession>,
+    mut slot_state: ResMut<ReturnSlotState>,
+    audio: Res<AudioBank>,
+) {
+    let Some((_, _, ref mut timer)) = slot_state.pending_drop else {
+        return;
+    };
+    *timer -= time.delta_secs();
+    if *timer > 0.0 {
         return;
     }
 
-    if let Ok(mut t) = fall_top_q.get_single_mut() {
-        t.0.clear();
-    }
-    if let Ok(mut t) = fall_bot_q.get_single_mut() {
-        t.0.clear();
-    }
-
-    // Minimalist corner clock & wing — zero floor/gallery counters!
-    if let Ok(mut t) = corner_q.get_single_mut() {
-        t.0 = format!(
-            "{} Wing · {}",
-            player.wing.name(),
-            format_clock(session.save.time_of_day_seconds)
-        );
-    }
-
-    if let Ok((mut bg, mut vis)) = cross_q.get_single_mut() {
-        *vis = Visibility::Visible;
-        bg.0 = if player.hover.is_some() {
-            Color::srgb(1.0, 0.82, 0.45)
+    if let Some((addr, spine, _)) = slot_state.pending_drop.take() {
+        let res = session.engine.evaluate_submission(&addr);
+        if res.is_match {
+            session.save.has_won = true;
+            sync_player_to_save(&player, &mut session.save);
+            save_to_disk_async(session.save.clone());
+            audio.play(&mut commands, &audio.ascension);
+            next_mode.set(GameMode::Ascension);
         } else {
-            Color::srgba(1.0, 0.98, 0.93, 0.72)
-        };
+            audio.play(&mut commands, &audio.reject);
+            slot_state.last_outcome = Some(format!(
+                "\"{spine}\" fell down the chute and vanished. Nothing happened."
+            ));
+            slot_state.dirty = true;
+            if *mode.get() == GameMode::Playing {
+                session.toast_message = Some((
+                    "The volume vanished down the chute. Nothing happened.".into(),
+                    3.2,
+                ));
+            }
+        }
     }
+}
 
-    if let Ok(mut t) = prompt_q.get_single_mut() {
-        t.0 = match &player.hover {
-            Some(HoverTarget::Book {
-                address,
-                is_checked,
-                ..
-            }) => {
-                if *is_checked {
-                    format!("[E] Volume {} · checked", address.volume + 1)
-                } else {
-                    format!("[E] Volume {}", address.volume + 1)
-                }
-            }
-            Some(HoverTarget::Bed) => {
-                if is_library_dark(session.save.time_of_day_seconds) {
-                    "[E] Sleep until lights return".to_string()
-                } else {
-                    "[E] Sleep".to_string()
-                }
-            }
-            Some(HoverTarget::ReturnSlot) => {
-                let count = session.save.satchel_count();
-                if count == 0 {
-                    "[E] Return Slot".to_string()
-                } else {
-                    format!("[E] Return Slot ({count})")
-                }
-            }
-            None => String::new(),
-        };
-    }
-
-    if let Ok(mut t) = sub_q.get_single_mut() {
-        t.0 = if player.can_vault_railing {
-            "[F / Space] Leap into chasm".to_string()
-        } else {
-            String::new()
-        };
-    }
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct UiModalStates<'w> {
+    pub reader: ResMut<'w, BookReaderState>,
+    pub slot: ResMut<'w, ReturnSlotState>,
+    pub journal: ResMut<'w, JournalUiState>,
+    pub pause: ResMut<'w, PauseUiState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -478,39 +338,109 @@ pub fn gameplay_input_system(
     mut next_mode: ResMut<NextState<GameMode>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    mut settings: ResMut<UserSettings>,
     player: Res<PlayerState>,
     mut session: ResMut<GameSession>,
     mut daily_examined: ResMut<DailyExaminedBooks>,
     mut chunk_mgr: ResMut<ChunkManager>,
     mut fade_action: ResMut<PendingFadeAction>,
+    mut falling_books: ResMut<FallingBookPool>,
     cursor_state: Res<CursorReleaseState>,
-    mut reader_state: ResMut<BookReaderState>,
-    mut slot_state: ResMut<ReturnSlotState>,
-    mut journal_state: ResMut<JournalUiState>,
-    mut pause_state: ResMut<PauseUiState>,
+    mut modals: UiModalStates,
     audio: Res<AudioBank>,
 ) {
+    let reader_state = &mut modals.reader;
+    let slot_state = &mut modals.slot;
+    let journal_state = &mut modals.journal;
+    let pause_state = &mut modals.pause;
     match *mode.get() {
         GameMode::Playing => {
-            if player.is_falling
-                || session.fade_phase != FadePhase::None
+            if session.fade_phase != FadePhase::None
                 || cursor_state.released_by_os
                 || cursor_state.just_relocked
             {
                 return;
             }
-            if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyP) {
+            // Menu is always accessible, including while falling!
+            if keys.just_pressed(settings.keys.pause) {
                 pause_state.show_coords = false;
+                pause_state.listening_for = None;
                 pause_state.dirty = true;
                 next_mode.set(GameMode::Pause);
                 return;
             }
-            if keys.just_pressed(KeyCode::KeyJ) || keys.just_pressed(KeyCode::KeyB) {
+
+            // Right-clicking anywhere while holding a book in hand stows it into the satchel (unless full)
+            if mouse.just_pressed(MouseButton::Right) && session.save.in_hand.is_some() {
+                match session.save.stow_hand_to_satchel() {
+                    Ok(true) => {
+                        audio.play(&mut commands, &audio.book_pull);
+                        sync_player_to_save(&player, &mut session.save);
+                        save_to_disk_async(session.save.clone());
+                    }
+                    Err(()) => {
+                        session.toast_message = Some((
+                            format!("Satchel full ({MAX_SATCHEL_SIZE}/{MAX_SATCHEL_SIZE})."),
+                            2.4,
+                        ));
+                    }
+                    Ok(false) => {}
+                }
+                return;
+            }
+
+            // Left-clicking while falling with a book in hand drops it into the chasm
+            if player.is_falling {
+                if mouse.just_pressed(MouseButton::Left) && session.save.in_hand.is_some() {
+                    toss_held_book_into_chasm(
+                        &mut commands,
+                        &audio,
+                        &player,
+                        &mut session,
+                        &mut daily_examined,
+                        &mut chunk_mgr,
+                        &mut falling_books,
+                    );
+                }
+                return;
+            }
+
+            if keys.just_pressed(settings.keys.journal) {
                 journal_state.dirty = true;
                 next_mode.set(GameMode::Journal);
                 return;
             }
-            if keys.just_pressed(KeyCode::KeyE) || mouse.just_pressed(MouseButton::Left) {
+
+            if keys.just_pressed(settings.keys.take_book) || mouse.just_pressed(MouseButton::Right)
+            {
+                if let Some(HoverTarget::Book {
+                    address,
+                    spine_text,
+                    ..
+                }) = player.hover.clone()
+                {
+                    let spine = std::str::from_utf8(&spine_text).unwrap_or("");
+                    let taken = session.save.take_into_hand(SatchelBook {
+                        address: address.clone(),
+                        spine_text: FixedStr::from_str_trunc(spine),
+                    });
+                    if taken {
+                        audio.play(&mut commands, &audio.book_pull);
+                        daily_examined.set_missing_addr(&address, true);
+                        chunk_mgr.mark_book_chunk_dirty(&address.floor, &address.gallery);
+                        sync_player_to_save(&player, &mut session.save);
+                        save_to_disk_async(session.save.clone());
+                    } else {
+                        session.toast_message = Some((
+                            format!("Satchel full ({MAX_SATCHEL_SIZE}/{MAX_SATCHEL_SIZE})."),
+                            2.4,
+                        ));
+                    }
+                    return;
+                }
+            }
+
+            if keys.just_pressed(settings.keys.interact) || mouse.just_pressed(MouseButton::Left) {
                 if let Some(target) = player.hover.clone() {
                     match target {
                         HoverTarget::Book {
@@ -518,12 +448,23 @@ pub fn gameplay_input_system(
                             spine_text,
                             ..
                         } => {
+                            // Any interaction with another book moves the book in hand to satchel unless full
+                            if session.save.in_hand.is_some()
+                                && session.save.stow_hand_to_satchel().is_err()
+                            {
+                                session.toast_message = Some((
+                                    format!(
+                                        "Satchel full ({MAX_SATCHEL_SIZE}/{MAX_SATCHEL_SIZE})."
+                                    ),
+                                    2.4,
+                                ));
+                            }
                             open_library_book(
                                 &mut commands,
                                 &audio,
                                 &mut daily_examined,
                                 &mut chunk_mgr,
-                                &mut reader_state,
+                                reader_state,
                                 &mut next_mode,
                                 address,
                                 spine_text,
@@ -531,30 +472,107 @@ pub fn gameplay_input_system(
                             );
                         }
                         HoverTarget::Bed => {
+                            // Any interaction with a bed moves the book in hand to satchel unless full
+                            if session.save.in_hand.is_some() {
+                                let _ = session.save.stow_hand_to_satchel();
+                            }
                             session.fade_is_death = false;
                             session.fade_phase = FadePhase::FadingOut;
                             fade_action.action = Some(FadeAction::BedSleep);
                         }
                         HoverTarget::ReturnSlot => {
-                            slot_state.last_result = None;
-                            slot_state.dirty = true;
-                            next_mode.set(GameMode::ReturnSlot);
+                            // Interacting with the Return Slot while holding a book drops it in immediately!
+                            if session.save.in_hand.is_some() {
+                                if slot_state.pending_drop.is_none() {
+                                    if let Some(item) = session.save.in_hand.take() {
+                                        daily_examined.set_missing_addr(&item.address, true);
+                                        chunk_mgr.mark_book_chunk_dirty(
+                                            &item.address.floor,
+                                            &item.address.gallery,
+                                        );
+                                        sync_player_to_save(&player, &mut session.save);
+                                        save_to_disk_async(session.save.clone());
+                                        audio.play(&mut commands, &audio.book_pull);
+                                        slot_state.last_outcome = None;
+                                        slot_state.pending_drop = Some((
+                                            item.address,
+                                            item.spine_text.as_str().to_string(),
+                                            0.85,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                if slot_state.pending_drop.is_none() {
+                                    slot_state.last_outcome = None;
+                                }
+                                slot_state.dirty = true;
+                                next_mode.set(GameMode::ReturnSlot);
+                            }
                         }
                     }
+                } else if mouse.just_pressed(MouseButton::Left)
+                    && session.save.in_hand.is_some()
+                    && player.is_at_chasm_edge()
+                {
+                    // Left-clicking while standing at the chasm edge drops the held book into the chasm!
+                    toss_held_book_into_chasm(
+                        &mut commands,
+                        &audio,
+                        &player,
+                        &mut session,
+                        &mut daily_examined,
+                        &mut chunk_mgr,
+                        &mut falling_books,
+                    );
                 }
             }
         }
         GameMode::BookReader => {
-            if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyE) {
+            if keys.just_pressed(settings.keys.pause)
+                || keys.just_pressed(settings.keys.interact)
+                || mouse.just_pressed(MouseButton::Right)
+            {
                 sync_player_to_save(&player, &mut session.save);
                 save_to_disk_async(session.save.clone());
                 next_mode.set(GameMode::Playing);
                 return;
             }
-            let delta = if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::KeyD)
+            if !reader_state.archive_mode && keys.just_pressed(settings.keys.take_book) {
+                if let Some(addr) = reader_state.address.clone() {
+                    if session.save.remove_held_or_satchel_by_addr(&addr) {
+                        audio.play(&mut commands, &audio.book_pull);
+                        daily_examined.set_missing_addr(&addr, false);
+                        chunk_mgr.mark_book_chunk_dirty(&addr.floor, &addr.gallery);
+                    } else {
+                        let spine = std::str::from_utf8(&reader_state.spine_bytes).unwrap_or("");
+                        let taken = session.save.take_into_hand(SatchelBook {
+                            address: addr.clone(),
+                            spine_text: FixedStr::from_str_trunc(spine),
+                        });
+                        if taken {
+                            audio.play(&mut commands, &audio.book_pull);
+                            daily_examined.set_missing_addr(&addr, true);
+                            chunk_mgr.mark_book_chunk_dirty(&addr.floor, &addr.gallery);
+                        } else {
+                            session.toast_message = Some((
+                                format!("Satchel full ({MAX_SATCHEL_SIZE}/{MAX_SATCHEL_SIZE})."),
+                                2.4,
+                            ));
+                        }
+                    }
+                    sync_player_to_save(&player, &mut session.save);
+                    save_to_disk_async(session.save.clone());
+                }
+                next_mode.set(GameMode::Playing);
+                return;
+            }
+            let delta = if keys.just_pressed(KeyCode::ArrowRight)
+                || keys.just_pressed(settings.keys.move_right)
             {
                 1
-            } else if keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::KeyA) {
+            } else if keys.just_pressed(KeyCode::ArrowLeft)
+                || keys.just_pressed(settings.keys.move_left)
+            {
                 -1
             } else if keys.just_pressed(KeyCode::PageDown) {
                 10
@@ -570,9 +588,6 @@ pub fn gameplay_input_system(
                     reader_state.current_page = next_p;
                     reader_state.dirty = true;
                     audio.play(&mut commands, &audio.page_turn);
-                    if !reader_state.archive_mode {
-                        session.save.advance_time_of_day(12.0);
-                    }
                 }
             } else if keys.just_pressed(KeyCode::Home) && reader_state.current_page != 0 {
                 reader_state.current_page = 0;
@@ -584,28 +599,91 @@ pub fn gameplay_input_system(
                 reader_state.current_page = PAGES_PER_BOOK - 1;
                 reader_state.dirty = true;
                 audio.play(&mut commands, &audio.page_turn);
-            } else if keys.just_pressed(KeyCode::KeyR) {
-                reader_state.show_ruler = !reader_state.show_ruler;
-                reader_state.dirty = true;
             }
         }
         GameMode::ReturnSlot => {
-            if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyE) {
+            if keys.just_pressed(settings.keys.pause) || keys.just_pressed(settings.keys.interact) {
                 next_mode.set(GameMode::Playing);
             }
         }
         GameMode::Journal => {
-            if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyJ) {
+            if keys.just_pressed(settings.keys.pause) || keys.just_pressed(settings.keys.journal) {
                 next_mode.set(GameMode::Playing);
             }
         }
         GameMode::Pause => {
-            if keys.just_pressed(KeyCode::Escape) {
+            if let Some(action) = pause_state.listening_for {
+                for &(k, _) in BINDABLE_KEYS {
+                    if keys.just_pressed(k) {
+                        if k == KeyCode::Escape && action != ControlAction::Pause {
+                            pause_state.listening_for = None;
+                        } else {
+                            settings.keys.set(action, k);
+                            settings.save();
+                            pause_state.listening_for = None;
+                        }
+                        pause_state.dirty = true;
+                        return;
+                    }
+                }
+                return;
+            }
+            if keys.just_pressed(settings.keys.pause) {
                 next_mode.set(GameMode::Playing);
             }
         }
         _ => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toss_held_book_into_chasm(
+    commands: &mut Commands,
+    audio: &AudioBank,
+    player: &PlayerState,
+    session: &mut GameSession,
+    daily_examined: &mut DailyExaminedBooks,
+    chunk_mgr: &mut ChunkManager,
+    falling_books: &mut FallingBookPool,
+) {
+    let Some(item) = session.save.in_hand.take() else {
+        return;
+    };
+    daily_examined.set_missing_addr(&item.address, true);
+    chunk_mgr.mark_book_chunk_dirty(&item.address.floor, &item.address.gallery);
+
+    let cam_pos = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT, player.local_z);
+    let cam_rot = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
+    let forward = (cam_rot * -Vec3::Z).normalize_or_zero();
+
+    let (origin, vel) = if player.is_falling {
+        (
+            cam_pos + forward * 0.45,
+            Vec3::new(player.air_vel_x, player.vel_y, player.air_vel_z)
+                + forward * 3.4
+                + Vec3::new(0.0, 1.3, 0.0),
+        )
+    } else {
+        let inward_x = if player.local_x < 0.0 { 1.0 } else { -1.0 };
+        let start_x = if player.local_x.abs() > CHASM_HALF_WIDTH - 0.18 {
+            player.local_x.signum() * (CHASM_HALF_WIDTH - 0.24)
+        } else {
+            player.local_x
+        };
+        let mut vx = forward.x * 3.8;
+        if vx * inward_x < 2.2 {
+            vx = inward_x * 2.6;
+        }
+        (
+            Vec3::new(start_x, cam_pos.y - 0.16, player.local_z + forward.z * 0.32),
+            Vec3::new(vx, (forward.y * 2.2).clamp(-1.0, 2.2) + 0.8, forward.z * 3.2),
+        )
+    };
+
+    falling_books.toss_book(origin, vel, cam_rot);
+    audio.play(commands, &audio.book_pull);
+    sync_player_to_save(player, &mut session.save);
+    save_to_disk_async(session.save.clone());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -683,7 +761,9 @@ pub fn rebuild_active_modal_system(
     session: Res<GameSession>,
     player: Res<PlayerState>,
     audio: Res<AudioBank>,
+    settings: Res<UserSettings>,
     mut title_state: ResMut<TitleInputState>,
+    spawn_preset: Res<SpawnPreset>,
     mut reader_state: ResMut<BookReaderState>,
     mut slot_state: ResMut<ReturnSlotState>,
     mut journal_state: ResMut<JournalUiState>,
@@ -719,7 +799,7 @@ pub fn rebuild_active_modal_system(
     match cur {
         GameMode::Title => {
             title_state.dirty = false;
-            spawn_title_modal(&mut commands, &title_state);
+            spawn_title_modal(&mut commands, &title_state, *spawn_preset);
         }
         GameMode::BookReader => {
             reader_state.dirty = false;
@@ -735,7 +815,7 @@ pub fn rebuild_active_modal_system(
         }
         GameMode::Pause => {
             pause_state.dirty = false;
-            spawn_pause_modal(&mut commands, &session, &player, &audio, &pause_state);
+            spawn_pause_modal(&mut commands, &session, &player, &audio, &settings, &pause_state);
         }
         GameMode::Ascension => {
             spawn_ascension_modal(&mut commands, &session);
@@ -750,20 +830,37 @@ pub fn modal_button_system(
     mut q: Query<(&Interaction, &UiAction, &mut BackgroundColor), (Changed<Interaction>, With<Button>)>,
     mut next_mode: ResMut<NextState<GameMode>>,
     mut session: ResMut<GameSession>,
+    mut settings: ResMut<UserSettings>,
     mut daily_examined: ResMut<DailyExaminedBooks>,
     mut player: ResMut<PlayerState>,
     mut chunk_mgr: ResMut<ChunkManager>,
+    mut falling_books: ResMut<FallingBookPool>,
     mut title_state: ResMut<TitleInputState>,
-    mut reader_state: ResMut<BookReaderState>,
-    mut slot_state: ResMut<ReturnSlotState>,
-    mut journal_state: ResMut<JournalUiState>,
-    mut pause_state: ResMut<PauseUiState>,
+    spawn_preset: Res<SpawnPreset>,
+    mut modals: UiModalStates,
     mut audio: ResMut<AudioBank>,
 ) {
+    let reader_state = &mut modals.reader;
+    let slot_state = &mut modals.slot;
+    let journal_state = &mut modals.journal;
+    let pause_state = &mut modals.pause;
     for (interaction, action, mut bg) in q.iter_mut() {
+        let is_invisible_page_turn = matches!(action, UiAction::BookPageDelta(_));
         match *interaction {
-            Interaction::Hovered => bg.0 = COL_BTN_HOVER,
-            Interaction::None => bg.0 = button_base_color(action),
+            Interaction::Hovered => {
+                bg.0 = if is_invisible_page_turn {
+                    Color::NONE
+                } else {
+                    COL_BTN_HOVER
+                };
+            }
+            Interaction::None => {
+                bg.0 = if is_invisible_page_turn {
+                    Color::NONE
+                } else {
+                    button_base_color(action)
+                };
+            }
             Interaction::Pressed => match action.clone() {
                 UiAction::RerollSeed => {
                     title_state.seed = generate_random_seed();
@@ -773,10 +870,11 @@ pub fn modal_button_system(
                     let seed = title_state.seed.clone();
                     let story = generate_life_story(&seed, &title_state.custom_name);
                     let engine = BabelLibraryEngine::new(seed.clone(), story, None);
-                    let save = SaveData::new(
+                    let save = SaveData::new_with_spawn(
                         &seed,
                         &engine.life_story.profile.full_name,
                         engine.target_address.clone(),
+                        *spawn_preset,
                     );
                     save_to_disk_async(save.clone());
                     session.engine = engine;
@@ -784,6 +882,7 @@ pub fn modal_button_system(
                     player.load_from_save(&save);
                     daily_examined.reset_daily_at(&player.floor, &player.gallery);
                     chunk_mgr.clear_all(&mut commands);
+                    falling_books.clear();
                     next_mode.set(GameMode::Playing);
                 }
                 UiAction::ResumeSave => {
@@ -800,6 +899,7 @@ pub fn modal_button_system(
                         player.load_from_save(&saved);
                         daily_examined.reset_daily_at(&player.floor, &player.gallery);
                         chunk_mgr.clear_all(&mut commands);
+                        falling_books.clear();
                         next_mode.set(GameMode::Playing);
                     }
                 }
@@ -810,51 +910,9 @@ pub fn modal_button_system(
                         reader_state.current_page = next_p;
                         reader_state.dirty = true;
                         audio.play(&mut commands, &audio.page_turn);
-                        if !reader_state.archive_mode {
-                            session.save.advance_time_of_day(12.0);
-                        }
                     }
                 }
-                UiAction::BookPageSet(p) => {
-                    let clamped = p.min(PAGES_PER_BOOK - 1);
-                    if clamped != reader_state.current_page {
-                        reader_state.current_page = clamped;
-                        reader_state.dirty = true;
-                        audio.play(&mut commands, &audio.page_turn);
-                        if !reader_state.archive_mode {
-                            session.save.advance_time_of_day(12.0);
-                        }
-                    }
-                }
-                UiAction::BookToggleRuler => {
-                    reader_state.show_ruler = !reader_state.show_ruler;
-                    reader_state.dirty = true;
-                }
-                UiAction::BookToggleSatchel => {
-                    if let Some(addr) = reader_state.address.clone() {
-                        if session.save.remove_from_satchel_by_addr(&addr) {
-                            session.toast_message = Some(("Returned volume to shelf.".into(), 2.6));
-                        } else {
-                            let spine = std::str::from_utf8(&reader_state.spine_bytes).unwrap_or("");
-                            let added = session.save.add_to_satchel(SatchelBook {
-                                address: addr,
-                                spine_text: FixedStr::from_str_trunc(spine),
-                            });
-                            if added {
-                                session.toast_message = Some(("Took volume.".into(), 2.6));
-                            } else {
-                                session.toast_message = Some((
-                                    format!("Satchel full ({MAX_SATCHEL_SIZE}/{MAX_SATCHEL_SIZE})."),
-                                    2.6,
-                                ));
-                            }
-                        }
-                        sync_player_to_save(&player, &mut session.save);
-                        save_to_disk_async(session.save.clone());
-                        reader_state.dirty = true;
-                    }
-                }
-                UiAction::BookExportTxt => {
+                UiAction::ExportArchiveTxt => {
                     let p = &session.engine.life_story.profile;
                     let filename = format!(
                         "life_story_{}_{}_410x40x80.txt",
@@ -872,19 +930,25 @@ pub fn modal_button_system(
                     next_mode.set(GameMode::Playing);
                 }
                 UiAction::SubmitSatchel(idx) => {
+                    if slot_state.pending_drop.is_some() {
+                        continue;
+                    }
                     if let Some(item) = session.save.satchel.get(idx).and_then(|s| s.clone()) {
-                        let res = session.engine.evaluate_submission(&item.address);
-                        if res.is_match {
-                            session.save.has_won = true;
-                            sync_player_to_save(&player, &mut session.save);
-                            save_to_disk_async(session.save.clone());
-                            audio.play(&mut commands, &audio.ascension);
-                            next_mode.set(GameMode::Ascension);
-                        } else {
-                            audio.play(&mut commands, &audio.reject);
-                            slot_state.last_result = Some((item.address, res));
-                            slot_state.dirty = true;
-                        }
+                        // Any volume can be dropped into the slot; it falls in and leaves your satchel,
+                        // and acceptance is determined only after it drops down the chute.
+                        session.save.remove_satchel_slot(idx);
+                        daily_examined.set_missing_addr(&item.address, true);
+                        chunk_mgr.mark_book_chunk_dirty(&item.address.floor, &item.address.gallery);
+                        sync_player_to_save(&player, &mut session.save);
+                        save_to_disk_async(session.save.clone());
+                        audio.play(&mut commands, &audio.book_pull);
+                        slot_state.last_outcome = None;
+                        slot_state.pending_drop = Some((
+                            item.address,
+                            item.spine_text.as_str().to_string(),
+                            0.85,
+                        ));
+                        slot_state.dirty = true;
                     }
                 }
                 UiAction::ReadSatchel(idx) => {
@@ -895,7 +959,7 @@ pub fn modal_button_system(
                             &audio,
                             &mut daily_examined,
                             &mut chunk_mgr,
-                            &mut reader_state,
+                            reader_state,
                             &mut next_mode,
                             item.address,
                             spine,
@@ -903,11 +967,56 @@ pub fn modal_button_system(
                         );
                     }
                 }
+                UiAction::HoldSatchel(idx) => {
+                    if session.save.equip_satchel_slot_to_hand(idx) {
+                        audio.play(&mut commands, &audio.book_pull);
+                        sync_player_to_save(&player, &mut session.save);
+                        save_to_disk_async(session.save.clone());
+                        journal_state.dirty = true;
+                    }
+                }
+                UiAction::ReadHand => {
+                    if let Some(item) = session.save.in_hand.clone() {
+                        let spine = session.engine.get_book_appearance(&item.address).spine_bytes;
+                        open_library_book(
+                            &mut commands,
+                            &audio,
+                            &mut daily_examined,
+                            &mut chunk_mgr,
+                            reader_state,
+                            &mut next_mode,
+                            item.address,
+                            spine,
+                            0,
+                        );
+                    }
+                }
+                UiAction::StowHand => {
+                    if session.save.stow_hand_to_satchel().is_ok() {
+                        audio.play(&mut commands, &audio.book_pull);
+                        sync_player_to_save(&player, &mut session.save);
+                        save_to_disk_async(session.save.clone());
+                        journal_state.dirty = true;
+                    }
+                }
+                UiAction::DropHand => {
+                    if let Some(item) = session.save.in_hand.take() {
+                        daily_examined.set_missing_addr(&item.address, true);
+                        chunk_mgr.mark_book_chunk_dirty(&item.address.floor, &item.address.gallery);
+                        sync_player_to_save(&player, &mut session.save);
+                        save_to_disk_async(session.save.clone());
+                        journal_state.dirty = true;
+                    }
+                }
                 UiAction::JournalTab(tab) => {
                     journal_state.tab = tab;
                     journal_state.dirty = true;
                 }
                 UiAction::DropSatchel(idx) => {
+                    if let Some(item) = session.save.satchel.get(idx).and_then(|s| s.clone()) {
+                        daily_examined.set_missing_addr(&item.address, true);
+                        chunk_mgr.mark_book_chunk_dirty(&item.address.floor, &item.address.gallery);
+                    }
                     session.save.remove_satchel_slot(idx);
                     sync_player_to_save(&player, &mut session.save);
                     save_to_disk_async(session.save.clone());
@@ -917,8 +1026,23 @@ pub fn modal_button_system(
                     audio.muted = !audio.muted;
                     pause_state.dirty = true;
                 }
+                UiAction::ToggleShowFps => {
+                    settings.show_fps = !settings.show_fps;
+                    settings.save();
+                    pause_state.dirty = true;
+                }
                 UiAction::SensitivityDelta(d) => {
                     player.sensitivity = (player.sensitivity + d).clamp(0.0008, 0.0050);
+                    pause_state.dirty = true;
+                }
+                UiAction::StartRebind(action) => {
+                    pause_state.listening_for = Some(action);
+                    pause_state.dirty = true;
+                }
+                UiAction::ResetControls => {
+                    settings.keys = KeyBindings::default();
+                    settings.save();
+                    pause_state.listening_for = None;
                     pause_state.dirty = true;
                 }
                 UiAction::OpenArchive => {
@@ -934,7 +1058,10 @@ pub fn modal_button_system(
                 }
                 UiAction::TeleportNearTarget => {
                     let t = session.engine.target_address.clone();
-                    let arrival_gal = t.gallery.with_offset(-1);
+                    let arrival_gal = t
+                        .gallery
+                        .checked_with_offset(-1)
+                        .unwrap_or_else(|| t.gallery.with_offset(1));
                     player.floor = t.floor.clone();
                     player.gallery = arrival_gal;
                     player.wing = t.wing;
@@ -950,6 +1077,7 @@ pub fn modal_button_system(
                     sync_player_to_save(&player, &mut session.save);
                     save_to_disk_async(session.save.clone());
                     chunk_mgr.clear_all(&mut commands);
+                    falling_books.clear();
                     session.toast_message = Some((
                         format!(
                             "One gallery from Case {}, Shelf {}, Volume {}.",
@@ -987,13 +1115,14 @@ fn button_base_color(action: &UiAction) -> Color {
         UiAction::StartNew
         | UiAction::ResumeSave
         | UiAction::CloseToPlay
-        | UiAction::BookToggleSatchel
         | UiAction::SubmitSatchel(_)
         | UiAction::TeleportNearTarget
         | UiAction::AscensionNewLife => COL_BTN_PRIMARY,
-        UiAction::ResetToTitle | UiAction::ToggleRevealCoords | UiAction::DropSatchel(_) => {
-            COL_BTN_DANGER
-        }
+        UiAction::ResetToTitle
+        | UiAction::ToggleRevealCoords
+        | UiAction::DropSatchel(_)
+        | UiAction::DropHand => COL_BTN_DANGER,
+        UiAction::BookPageDelta(_) => Color::NONE,
         _ => COL_BTN,
     }
 }
@@ -1026,7 +1155,11 @@ fn spawn_btn(parent: &mut ChildBuilder, label: &str, action: UiAction, font_size
         });
 }
 
-fn spawn_title_modal(commands: &mut Commands, state: &TitleInputState) {
+fn spawn_title_modal(
+    commands: &mut Commands,
+    state: &TitleInputState,
+    spawn_preset: SpawnPreset,
+) {
     commands
         .spawn((
             Node {
@@ -1075,7 +1208,7 @@ fn spawn_title_modal(commands: &mut Commands, state: &TitleInputState) {
                 card.spawn((
                     Text::new(
                         "Somewhere upon these shelves stands a single volume of 410 pages, \
-                         40 lines to the page, 80 characters to the line — the exact, word-for-word \
+                         40 lines to the page, 80 characters to the line - the exact, word-for-word \
                          story of your life. Find it, drop it into any Return Slot, and your stay ends.",
                     ),
                     TextFont {
@@ -1100,8 +1233,12 @@ fn spawn_title_modal(commands: &mut Commands, state: &TitleInputState) {
                     BorderColor(COL_BORDER),
                 ))
                 .with_children(|box_n| {
+                    let mut info = format!("Name: {name_display}\nSeed: {}", state.seed);
+                    if !spawn_preset.is_default() {
+                        info.push_str(&format!("\nNew Game Spawn: {}", spawn_preset.describe()));
+                    }
                     box_n.spawn((
-                        Text::new(format!("Name: {name_display}\nSeed: {}", state.seed)),
+                        Text::new(info),
                         TextFont {
                             font_size: 13.0,
                             ..default()
@@ -1126,22 +1263,9 @@ fn spawn_title_modal(commands: &mut Commands, state: &TitleInputState) {
                             14.0,
                         );
                     }
-                    spawn_btn(row, "Begin Eternity", UiAction::StartNew, 14.0);
+                    spawn_btn(row, "Begin", UiAction::StartNew, 14.0);
                     spawn_btn(row, "Reroll Seed", UiAction::RerollSeed, 13.0);
                 });
-
-                card.spawn((
-                    Text::new(
-                        "Pregenerates a unique 410-page life story (1,312,000 chars, 29-symbol alphabet) \
-                         and places it at an exact 6,373,760-bit coordinate inside a static-size Library \
-                         large enough to hold all 29^1,312,000 possible books.",
-                    ),
-                    TextFont {
-                        font_size: 11.0,
-                        ..default()
-                    },
-                    TextColor(COL_INK_MUTED),
-                ));
             });
         });
 }
@@ -1160,66 +1284,13 @@ fn spawn_book_reader_modal(
     };
 
     let lines = split_page_lines(&page_str);
-    let mut formatted = String::with_capacity(3600);
-    if state.show_ruler {
-        formatted.push_str("    ");
-        for c in 1..=CHARS_PER_LINE {
-            if c % 10 == 0 {
-                formatted.push(char::from_digit((c / 10) as u32, 10).unwrap_or('0'));
-            } else if c % 5 == 0 {
-                formatted.push('+');
-            } else {
-                formatted.push('.');
-            }
-        }
-        formatted.push('\n');
-    }
+    let mut formatted = String::with_capacity(3400);
     for (idx, line) in lines.iter().enumerate() {
-        if state.show_ruler {
-            formatted.push_str(&format!("{:02}  ", idx + 1));
-        }
         formatted.push_str(line);
         if idx + 1 < LINES_PER_PAGE {
             formatted.push('\n');
         }
     }
-
-    let spine_str = std::str::from_utf8(&state.spine_bytes).unwrap_or("");
-    let header_title = if state.archive_mode {
-        format!(
-            "The Book of Life — {} (Archive Verification)",
-            session.engine.life_story.profile.full_name
-        )
-    } else if let Some(addr) = &state.address {
-        format!("{}   |   Spine: \"{}\"", addr.format_local(), spine_str)
-    } else {
-        "Volume".to_string()
-    };
-
-    let footer_info = if state.archive_mode {
-        let v = verify_life_story(&session.engine.life_story);
-        format!(
-            "VERIFIED: {} pages × {} lines × {} chars = {} chars · 29-char alphabet: {}",
-            v.page_count,
-            LINES_PER_PAGE,
-            CHARS_PER_LINE,
-            v.total_chars,
-            if v.valid { "PASS" } else { "FAIL" }
-        )
-    } else {
-        let words = scan_accidental_words(&page_str);
-        if words.is_empty() {
-            "No accidental English words (3+ letters) on this page.".to_string()
-        } else {
-            let preview: Vec<String> = words.into_iter().take(12).collect();
-            format!("Accidental English words: {}", preview.join(", "))
-        }
-    };
-
-    let in_satchel = state
-        .address
-        .as_ref()
-        .is_some_and(|a| session.save.is_in_satchel(a));
 
     commands
         .spawn((
@@ -1231,7 +1302,7 @@ fn spawn_book_reader_modal(
                 align_items: AlignItems::Center,
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.03, 0.02, 0.015, 0.84)),
+            BackgroundColor(Color::srgba(0.025, 0.018, 0.012, 0.86)),
             GlobalZIndex(50),
             ModalRoot,
         ))
@@ -1239,147 +1310,66 @@ fn spawn_book_reader_modal(
             backdrop
                 .spawn((
                     Node {
+                        position_type: PositionType::Relative,
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(8.0),
-                        padding: UiRect::all(Val::Px(14.0)),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        row_gap: Val::Px(10.0),
+                        padding: UiRect::axes(Val::Px(28.0), Val::Px(22.0)),
                         border: UiRect::all(Val::Px(1.0)),
-                        max_height: Val::Percent(97.0),
-                        max_width: Val::Percent(97.0),
+                        max_height: Val::Percent(96.0),
+                        max_width: Val::Percent(96.0),
                         ..default()
                     },
-                    BackgroundColor(COL_PANEL_BG),
-                    BorderColor(COL_BORDER),
+                    BackgroundColor(COL_PAPER_BG),
+                    BorderColor(Color::srgb(0.75, 0.66, 0.50)),
                 ))
-                .with_children(|panel| {
-                    panel
-                        .spawn(Node {
-                            flex_direction: FlexDirection::Row,
-                            justify_content: JustifyContent::SpaceBetween,
-                            align_items: AlignItems::Center,
-                            column_gap: Val::Px(12.0),
-                            ..default()
-                        })
-                        .with_children(|top| {
-                            top.spawn((
-                                Text::new(header_title),
-                                TextFont {
-                                    font_size: 12.0,
-                                    ..default()
-                                },
-                                TextColor(COL_BRASS),
-                            ));
-                            top.spawn(Node {
-                                column_gap: Val::Px(6.0),
-                                ..default()
-                            })
-                            .with_children(|btns| {
-                                spawn_btn(
-                                    btns,
-                                    if state.show_ruler {
-                                        "Hide Ruler [R]"
-                                    } else {
-                                        "80x40 Ruler [R]"
-                                    },
-                                    UiAction::BookToggleRuler,
-                                    11.0,
-                                );
-                                if state.archive_mode {
-                                    spawn_btn(btns, "Export .txt", UiAction::BookExportTxt, 11.0);
-                                }
-                                spawn_btn(btns, "Close [E / Esc]", UiAction::CloseToPlay, 11.0);
-                            });
-                        });
-
-                    panel
-                        .spawn((
-                            Node {
-                                flex_direction: FlexDirection::Column,
-                                padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
-                                border: UiRect::all(Val::Px(1.0)),
-                                ..default()
-                            },
-                            BackgroundColor(COL_PAPER_BG),
-                            BorderColor(Color::srgb(0.75, 0.66, 0.50)),
-                        ))
-                        .with_children(|sheet| {
-                            sheet.spawn((
-                                Text::new(format!(
-                                    "PAGE {} OF {}    ({} LINES × {} CHARS)",
-                                    state.current_page + 1,
-                                    PAGES_PER_BOOK,
-                                    LINES_PER_PAGE,
-                                    CHARS_PER_LINE
-                                )),
-                                TextFont {
-                                    font_size: 10.5,
-                                    ..default()
-                                },
-                                TextColor(Color::srgb(0.42, 0.33, 0.22)),
-                                Node {
-                                    margin: UiRect::bottom(Val::Px(4.0)),
-                                    ..default()
-                                },
-                            ));
-                            sheet.spawn((
-                                Text::new(formatted),
-                                TextFont {
-                                    font_size: 12.0,
-                                    ..default()
-                                },
-                                TextColor(COL_PAPER_INK),
-                            ));
-                        });
-
-                    panel.spawn((
-                        Text::new(footer_info),
+                .with_children(|sheet| {
+                    sheet.spawn((
+                        Text::new(formatted),
                         TextFont {
-                            font_size: 11.0,
+                            font_size: 12.5,
                             ..default()
                         },
-                        TextColor(COL_INK_MUTED),
+                        TextColor(COL_PAPER_INK),
                     ));
-
-                    panel
-                        .spawn(Node {
-                            flex_direction: FlexDirection::Row,
-                            justify_content: JustifyContent::SpaceBetween,
-                            align_items: AlignItems::Center,
-                            column_gap: Val::Px(10.0),
+                    sheet.spawn((
+                        Text::new(format!("{}", state.current_page + 1)),
+                        TextFont {
+                            font_size: 12.0,
                             ..default()
-                        })
-                        .with_children(|bot| {
-                            bot.spawn(Node {
-                                column_gap: Val::Px(5.0),
-                                ..default()
-                            })
-                            .with_children(|nav| {
-                                spawn_btn(nav, "|<", UiAction::BookPageSet(0), 11.0);
-                                spawn_btn(nav, "-10", UiAction::BookPageDelta(-10), 11.0);
-                                spawn_btn(nav, "< Prev", UiAction::BookPageDelta(-1), 11.0);
-                                spawn_btn(nav, "Next >", UiAction::BookPageDelta(1), 11.0);
-                                spawn_btn(nav, "+10", UiAction::BookPageDelta(10), 11.0);
-                                spawn_btn(
-                                    nav,
-                                    ">|",
-                                    UiAction::BookPageSet(PAGES_PER_BOOK - 1),
-                                    11.0,
-                                );
-                            });
-
-                            if !state.archive_mode {
-                                spawn_btn(
-                                    bot,
-                                    if in_satchel {
-                                        "Return to Shelf"
-                                    } else {
-                                        "Take Volume"
-                                    },
-                                    UiAction::BookToggleSatchel,
-                                    11.0,
-                                );
-                            }
-                        });
+                        },
+                        TextColor(Color::srgb(0.42, 0.33, 0.22)),
+                    ));
                 });
+
+            // Invisible full-screen left & right half click zones (clicking on or outside the page turns it)
+            backdrop.spawn((
+                Button,
+                UiAction::BookPageDelta(-1),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Percent(0.0),
+                    top: Val::Percent(0.0),
+                    width: Val::Percent(50.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+            ));
+            backdrop.spawn((
+                Button,
+                UiAction::BookPageDelta(1),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Percent(50.0),
+                    top: Val::Percent(0.0),
+                    width: Val::Percent(50.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+            ));
         });
 }
 
@@ -1436,19 +1426,33 @@ fn spawn_return_slot_modal(
                             spawn_btn(h, "Close [E / Esc]", UiAction::CloseToPlay, 12.0);
                         });
 
-                    if let Some((addr, res)) = &state.last_result {
-                        let mm = match &res.first_mismatch {
-                            Some(m) => format!(
-                                "First mismatch: Pg {}, Ln {}, Col {} ('{}' vs '{}')",
-                                m.page, m.line, m.col, m.found_char, m.expected_char
-                            ),
-                            None => "No mismatches".to_string(),
-                        };
+                    if let Some((_, spine, _)) = &state.pending_drop {
                         panel
                             .spawn((
                                 Node {
-                                    flex_direction: FlexDirection::Column,
-                                    row_gap: Val::Px(4.0),
+                                    padding: UiRect::all(Val::Px(12.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(COL_CARD_BG),
+                                BorderColor(COL_BRASS),
+                            ))
+                            .with_children(|c| {
+                                c.spawn((
+                                    Text::new(format!(
+                                        "\"{spine}\" slides down the brass chute..."
+                                    )),
+                                    TextFont {
+                                        font_size: 12.5,
+                                        ..default()
+                                    },
+                                    TextColor(COL_BRASS),
+                                ));
+                            });
+                    } else if let Some(outcome) = &state.last_outcome {
+                        panel
+                            .spawn((
+                                Node {
                                     padding: UiRect::all(Val::Px(12.0)),
                                     border: UiRect::all(Val::Px(1.0)),
                                     ..default()
@@ -1458,18 +1462,9 @@ fn spawn_return_slot_modal(
                             ))
                             .with_children(|c| {
                                 c.spawn((
-                                    Text::new(format!(
-                                        "REJECTED · {} ({:.4}% matched · {}/{} · longest run {} chars)\n{}\n{}",
-                                        addr.format_local(),
-                                        res.match_percent,
-                                        res.matched_chars,
-                                        res.total_chars,
-                                        res.longest_run,
-                                        mm,
-                                        res.verdict
-                                    )),
+                                    Text::new(outcome.clone()),
                                     TextFont {
-                                        font_size: 12.0,
+                                        font_size: 12.5,
                                         ..default()
                                     },
                                     TextColor(COL_INK_LIGHT),
@@ -1632,7 +1627,7 @@ fn spawn_journal_modal(
                                 .with_children(|c| {
                                     c.spawn((
                                         Text::new(format!(
-                                            "Who You Were: {} ({}–{}, age {}) · {}\nOccupation: {} · Parents: {} & {} · Partner: {} · Child: {}",
+                                            "Who You Were: {} ({}-{}, age {}) | {}\nOccupation: {} | Parents: {} & {} | Partner: {} | Child: {}",
                                             p.full_name,
                                             p.birth_year,
                                             p.death_year,
@@ -1666,7 +1661,7 @@ fn spawn_journal_modal(
                                     .with_children(|c| {
                                         c.spawn((
                                             Text::new(format!(
-                                                "{} ({} · near Page {})\n\"{}...\"",
+                                                "{} ({} | near Page {})\n\"{}...\"",
                                                 m.title, m.era, m.page_number, m.excerpt
                                             )),
                                             TextFont {
@@ -1679,7 +1674,47 @@ fn spawn_journal_modal(
                             }
                         }
                         JournalTab::Satchel => {
-                            if session.save.satchel_count() == 0 {
+                            if let Some(held) = &session.save.in_hand {
+                                panel
+                                    .spawn((
+                                        Node {
+                                            justify_content: JustifyContent::SpaceBetween,
+                                            align_items: AlignItems::Center,
+                                            padding: UiRect::all(Val::Px(10.0)),
+                                            border: UiRect::all(Val::Px(1.0)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(COL_CARD_BG),
+                                        BorderColor(COL_BRASS),
+                                    ))
+                                    .with_children(|row| {
+                                        row.spawn((
+                                            Text::new(format!(
+                                                "In Hands: \"{}\" | {}",
+                                                held.spine_text.as_str(),
+                                                held.address.format_local()
+                                            )),
+                                            TextFont {
+                                                font_size: 11.5,
+                                                ..default()
+                                            },
+                                            TextColor(COL_BRASS),
+                                        ));
+                                        row.spawn(Node {
+                                            column_gap: Val::Px(6.0),
+                                            ..default()
+                                        })
+                                        .with_children(|btns| {
+                                            spawn_btn(btns, "Open", UiAction::ReadHand, 11.0);
+                                            if session.save.satchel_count() < MAX_SATCHEL_SIZE {
+                                                spawn_btn(btns, "Stow", UiAction::StowHand, 11.0);
+                                            }
+                                            spawn_btn(btns, "Discard", UiAction::DropHand, 11.0);
+                                        });
+                                    });
+                            }
+
+                            if session.save.satchel_count() == 0 && session.save.in_hand.is_none() {
                                 panel.spawn((
                                     Text::new("No books currently carried."),
                                     TextFont {
@@ -1706,7 +1741,7 @@ fn spawn_journal_modal(
                                         .with_children(|row| {
                                             row.spawn((
                                                 Text::new(format!(
-                                                    "\"{}\" · {}",
+                                                    "\"{}\" | {}",
                                                     b.spine_text.as_str(),
                                                     b.address.format_local()
                                                 )),
@@ -1721,6 +1756,12 @@ fn spawn_journal_modal(
                                                 ..default()
                                             })
                                             .with_children(|btns| {
+                                                spawn_btn(
+                                                    btns,
+                                                    "Hold",
+                                                    UiAction::HoldSatchel(i),
+                                                    11.0,
+                                                );
                                                 spawn_btn(btns, "Open", UiAction::ReadSatchel(i), 11.0);
                                                 spawn_btn(
                                                     btns,
@@ -1743,6 +1784,7 @@ fn spawn_pause_modal(
     session: &GameSession,
     player: &PlayerState,
     audio: &AudioBank,
+    settings: &UserSettings,
     state: &PauseUiState,
 ) {
     commands
@@ -1763,12 +1805,14 @@ fn spawn_pause_modal(
             backdrop
                 .spawn((
                     Node {
-                        width: Val::Px(700.0),
-                        max_width: Val::Percent(94.0),
+                        width: Val::Px(720.0),
+                        max_width: Val::Percent(95.0),
+                        max_height: Val::Percent(94.0),
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(12.0),
-                        padding: UiRect::all(Val::Px(22.0)),
+                        row_gap: Val::Px(10.0),
+                        padding: UiRect::all(Val::Px(20.0)),
                         border: UiRect::all(Val::Px(1.0)),
+                        overflow: Overflow::clip_y(),
                         ..default()
                     },
                     BackgroundColor(COL_PANEL_BG),
@@ -1784,42 +1828,21 @@ fn spawn_pause_modal(
                         .with_children(|h| {
                             h.spawn((
                                 Text::new(format!(
-                                    "Menu & Archive  ·  Seed: {}",
+                                    "Menu & Archive\nSeed: {}",
                                     session.save.world_seed.as_str()
                                 )),
                                 TextFont {
-                                    font_size: 19.0,
+                                    font_size: 16.0,
                                     ..default()
                                 },
                                 TextColor(COL_BRASS),
                             ));
-                            spawn_btn(h, "Resume [Esc]", UiAction::CloseToPlay, 12.0);
-                        });
-
-                    panel
-                        .spawn((
-                            Node {
-                                padding: UiRect::all(Val::Px(12.0)),
-                                border: UiRect::all(Val::Px(1.0)),
-                                ..default()
-                            },
-                            BackgroundColor(COL_CARD_BG),
-                            BorderColor(COL_BORDER),
-                        ))
-                        .with_children(|c| {
-                            c.spawn((
-                                Text::new(
-                                    "WASD / Arrows: Walk, climb stairs, or steer while falling  ·  Shift: Run / Dive\n\
-                                     E / Click: Open book, Sleep in a dormitory bed, Use Return Slot  (E also closes books)\n\
-                                     F / Space (at railing): Leap into chasm  ·  Space (near edge while falling): Grab railing\n\
-                                     J: Memories & Satchel  ·  Esc: Menu & Archive  ·  Shelves reset every morning",
-                                ),
-                                TextFont {
-                                    font_size: 11.5,
-                                    ..default()
-                                },
-                                TextColor(COL_INK_MUTED),
-                            ));
+                            spawn_btn(
+                                h,
+                                &format!("Resume [{}]", key_to_name(settings.keys.pause)),
+                                UiAction::CloseToPlay,
+                                12.0,
+                            );
                         });
 
                     panel
@@ -1827,39 +1850,182 @@ fn spawn_pause_modal(
                             column_gap: Val::Px(8.0),
                             align_items: AlignItems::Center,
                             flex_wrap: FlexWrap::Wrap,
-                            row_gap: Val::Px(8.0),
+                            row_gap: Val::Px(6.0),
                             ..default()
                         })
                         .with_children(|row| {
                             spawn_btn(
                                 row,
                                 if audio.muted {
-                                    "Unmute Audio"
+                                    "Audio: Muted"
                                 } else {
-                                    "Mute Audio"
+                                    "Audio: On"
                                 },
                                 UiAction::ToggleMute,
-                                12.0,
+                                11.5,
                             );
-                            spawn_btn(row, "Sens -", UiAction::SensitivityDelta(-0.0004), 12.0);
+                            spawn_btn(
+                                row,
+                                if settings.show_fps {
+                                    "FPS Counter: On"
+                                } else {
+                                    "FPS Counter: Off"
+                                },
+                                UiAction::ToggleShowFps,
+                                11.5,
+                            );
+                            spawn_btn(row, "Sens -", UiAction::SensitivityDelta(-0.0004), 11.5);
                             row.spawn((
                                 Text::new(format!("Look: {:.1}", player.sensitivity * 1000.0)),
                                 TextFont {
-                                    font_size: 12.0,
+                                    font_size: 11.5,
                                     ..default()
                                 },
                                 TextColor(COL_INK_LIGHT),
                             ));
-                            spawn_btn(row, "Sens +", UiAction::SensitivityDelta(0.0004), 12.0);
-                            spawn_btn(row, "Save Now", UiAction::SaveNow, 12.0);
+                            spawn_btn(row, "Sens +", UiAction::SensitivityDelta(0.0004), 11.5);
+                            spawn_btn(row, "Save Now", UiAction::SaveNow, 11.5);
+                        });
+
+                    // Rebindable Controls panel - clean newline/row formatting
+                    panel
+                        .spawn((
+                            Node {
+                                flex_direction: FlexDirection::Column,
+                                row_gap: Val::Px(5.0),
+                                padding: UiRect::all(Val::Px(12.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                ..default()
+                            },
+                            BackgroundColor(COL_CARD_BG),
+                            BorderColor(COL_BORDER),
+                        ))
+                        .with_children(|ctrl| {
+                            ctrl.spawn(Node {
+                                justify_content: JustifyContent::SpaceBetween,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            })
+                            .with_children(|ch| {
+                                ch.spawn((
+                                    Text::new("Controls (click a key to rebind)"),
+                                    TextFont {
+                                        font_size: 12.5,
+                                        ..default()
+                                    },
+                                    TextColor(COL_BRASS),
+                                ));
+                                spawn_btn(ch, "Reset Defaults", UiAction::ResetControls, 10.5);
+                            });
+
+                            ctrl.spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                column_gap: Val::Px(18.0),
+                                width: Val::Percent(100.0),
+                                ..default()
+                            })
+                            .with_children(|cols| {
+                                for chunk in ControlAction::ALL.chunks(5) {
+                                    cols.spawn(Node {
+                                        flex_direction: FlexDirection::Column,
+                                        row_gap: Val::Px(4.0),
+                                        flex_grow: 1.0,
+                                        ..default()
+                                    })
+                                    .with_children(|col| {
+                                        for &action in chunk {
+                                            let is_listening =
+                                                state.listening_for == Some(action);
+                                            let key_label = if is_listening {
+                                                "Press key...".to_string()
+                                            } else {
+                                                key_to_name(settings.keys.get(action)).to_string()
+                                            };
+                                            col.spawn(Node {
+                                                flex_direction: FlexDirection::Row,
+                                                justify_content: JustifyContent::SpaceBetween,
+                                                align_items: AlignItems::Center,
+                                                ..default()
+                                            })
+                                            .with_children(|r| {
+                                                r.spawn((
+                                                    Text::new(action.label()),
+                                                    TextFont {
+                                                        font_size: 11.5,
+                                                        ..default()
+                                                    },
+                                                    TextColor(COL_INK_LIGHT),
+                                                ));
+                                                r.spawn((
+                                                    Button,
+                                                    UiAction::StartRebind(action),
+                                                    Node {
+                                                        min_width: Val::Px(78.0),
+                                                        padding: UiRect::axes(
+                                                            Val::Px(8.0),
+                                                            Val::Px(3.0),
+                                                        ),
+                                                        border: UiRect::all(Val::Px(1.0)),
+                                                        justify_content: JustifyContent::Center,
+                                                        align_items: AlignItems::Center,
+                                                        ..default()
+                                                    },
+                                                    BackgroundColor(if is_listening {
+                                                        COL_BTN_PRIMARY
+                                                    } else {
+                                                        COL_BTN
+                                                    }),
+                                                    BorderColor(if is_listening {
+                                                        COL_BRASS
+                                                    } else {
+                                                        COL_BORDER
+                                                    }),
+                                                ))
+                                                .with_children(|b| {
+                                                    b.spawn((
+                                                        Text::new(key_label),
+                                                        TextFont {
+                                                            font_size: 11.0,
+                                                            ..default()
+                                                        },
+                                                        TextColor(if is_listening {
+                                                            COL_BRASS
+                                                        } else {
+                                                            COL_INK_LIGHT
+                                                        }),
+                                                    ));
+                                                });
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+
+                            ctrl.spawn((
+                                Text::new(
+                                    "Mouse: Look around\n\
+                                     Left Click: Interact, turn book pages, or drop held book into chasm at edge / while falling\n\
+                                     Right Click: Stow held book to satchel, take shelf book into hand, or close book\n\
+                                     Clocks above Return Slots show the real-time hour; shelves reset at 06:30",
+                                ),
+                                TextFont {
+                                    font_size: 11.0,
+                                    ..default()
+                                },
+                                TextColor(COL_INK_MUTED),
+                                Node {
+                                    margin: UiRect::top(Val::Px(4.0)),
+                                    ..default()
+                                },
+                            ));
                         });
 
                     panel
                         .spawn((
                             Node {
                                 flex_direction: FlexDirection::Column,
-                                row_gap: Val::Px(10.0),
-                                padding: UiRect::all(Val::Px(14.0)),
+                                row_gap: Val::Px(8.0),
+                                padding: UiRect::all(Val::Px(12.0)),
                                 border: UiRect::all(Val::Px(1.0)),
                                 ..default()
                             },
@@ -1870,7 +2036,7 @@ fn spawn_pause_modal(
                             sp.spawn((
                                 Text::new("Archive Verification & Coordinate Oracle (Spoilers)"),
                                 TextFont {
-                                    font_size: 14.0,
+                                    font_size: 13.0,
                                     ..default()
                                 },
                                 TextColor(Color::srgb(0.95, 0.70, 0.64)),
@@ -1878,15 +2044,21 @@ fn spawn_pause_modal(
                             sp.spawn(Node {
                                 column_gap: Val::Px(8.0),
                                 flex_wrap: FlexWrap::Wrap,
-                                row_gap: Val::Px(8.0),
+                                row_gap: Val::Px(6.0),
                                 ..default()
                             })
                             .with_children(|btns| {
                                 spawn_btn(
                                     btns,
-                                    "Inspect 410-Page Life Story & Export .txt",
+                                    "Read 410-Page Life Story",
                                     UiAction::OpenArchive,
-                                    12.0,
+                                    11.5,
+                                );
+                                spawn_btn(
+                                    btns,
+                                    "Export .txt",
+                                    UiAction::ExportArchiveTxt,
+                                    11.5,
                                 );
                                 spawn_btn(
                                     btns,
@@ -1896,7 +2068,7 @@ fn spawn_pause_modal(
                                         "Reveal True Coordinates"
                                     },
                                     UiAction::ToggleRevealCoords,
-                                    12.0,
+                                    11.5,
                                 );
                             });
 
@@ -1904,7 +2076,7 @@ fn spawn_pause_modal(
                                 sp.spawn((
                                     Text::new(session.engine.target_address.format_oracle_preview()),
                                     TextFont {
-                                        font_size: 11.5,
+                                        font_size: 11.0,
                                         ..default()
                                     },
                                     TextColor(COL_BRASS),
@@ -1913,7 +2085,7 @@ fn spawn_pause_modal(
                                     sp,
                                     "Teleport 1 Gallery Away (Debug / Witness Ending)",
                                     UiAction::TeleportNearTarget,
-                                    12.0,
+                                    11.5,
                                 );
                             }
                         });
@@ -1924,8 +2096,8 @@ fn spawn_pause_modal(
                             ..default()
                         })
                         .with_children(|foot| {
-                            spawn_btn(foot, "Start Over", UiAction::ResetToTitle, 12.0);
-                            spawn_btn(foot, "Return to the Halls", UiAction::CloseToPlay, 12.0);
+                            spawn_btn(foot, "Start Over", UiAction::ResetToTitle, 11.5);
+                            spawn_btn(foot, "Return to the Library", UiAction::CloseToPlay, 11.5);
                         });
                 });
         });

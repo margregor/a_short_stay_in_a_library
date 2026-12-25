@@ -26,6 +26,18 @@ pub enum ChunkLod {
     Lod2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChunkBounds {
+    /// True if local_floor == 0 is the solid bottom floor (floor 0).
+    pub has_bottom: bool,
+    /// True if local_floor == CHUNK_FLOORS - 1 is the solid top floor (floor MAX).
+    pub has_top: bool,
+    /// True if local_gallery == 0 is the solid North end wall (gallery 0).
+    pub has_north_end: bool,
+    /// True if local_gallery == CHUNK_GALLERIES - 1 is the solid South end wall (gallery MAX).
+    pub has_south_end: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalExaminedBook {
     pub local_floor: u8,   // 0..3
@@ -34,6 +46,8 @@ pub struct LocalExaminedBook {
     pub bookcase: u8,
     pub shelf: u8,
     pub volume: u8,
+    /// True when the book has been taken into the satchel or dropped into the Return Slot today.
+    pub missing: bool,
 }
 
 pub struct BuiltChunkData {
@@ -233,6 +247,7 @@ pub fn build_chunk_data(
     chunk_gallery_low64: u64,
     gallery_base_mod5: u8,
     lod: ChunkLod,
+    bounds: ChunkBounds,
     local_examined: &[LocalExaminedBook],
 ) -> BuiltChunkData {
     match lod {
@@ -241,6 +256,7 @@ pub fn build_chunk_data(
             chunk_gallery_low64,
             gallery_base_mod5,
             ChunkLod::Lod0,
+            bounds,
             local_examined,
         ),
         ChunkLod::Lod1 => build_lod0_or_lod1(
@@ -248,14 +264,18 @@ pub fn build_chunk_data(
             chunk_gallery_low64,
             gallery_base_mod5,
             ChunkLod::Lod1,
+            bounds,
             &[],
         ),
-        ChunkLod::Lod2 => build_lod2(chunk_floor_low64, chunk_gallery_low64),
+        ChunkLod::Lod2 => build_lod2(chunk_floor_low64, chunk_gallery_low64, bounds),
     }
 }
 
 const COL_STONE_A: [f32; 3] = [0.64, 0.56, 0.45];
 const COL_STONE_B: [f32; 3] = [0.58, 0.50, 0.40];
+const COL_BOTTOM_TILE_A: [f32; 3] = [0.57, 0.50, 0.41];
+const COL_BOTTOM_TILE_B: [f32; 3] = [0.52, 0.45, 0.36];
+const COL_END_WALL: [f32; 3] = [0.67, 0.60, 0.49];
 const COL_STAIR: [f32; 3] = [0.56, 0.49, 0.39];
 const COL_WALL: [f32; 3] = [0.71, 0.64, 0.53];
 const COL_BEAM: [f32; 3] = [0.62, 0.54, 0.44];
@@ -266,9 +286,37 @@ const COL_MATTRESS: [f32; 3] = [0.86, 0.82, 0.74];
 const COL_BLANKET: [f32; 3] = [0.21, 0.27, 0.33];
 const COL_BULB: [f32; 3] = [1.0, 0.98, 0.92];
 const COL_WARM: [f32; 3] = [1.0, 0.72, 0.28];
+const COL_CLOCK_FACE: [f32; 3] = [0.95, 0.91, 0.82];
 
-fn build_lod2(chunk_floor_low64: u64, chunk_gallery_low64: u64) -> BuiltChunkData {
-    let mut matte = MeshAccum::with_capacity(96);
+fn push_end_wall(matte: &mut MeshAccum, y_base: f32, z_wall_center: f32, inward_dir: f32) {
+    let full_w = (WALL_OFFSET + 0.24) * 2.0;
+    matte.push_box(
+        Vec3::new(0.0, y_base + CLEAR_HEIGHT * 0.5 - SLAB_THICKNESS * 0.5, z_wall_center),
+        Vec3::new(full_w, FLOOR_HEIGHT, 0.32),
+        COL_END_WALL,
+    );
+    // Architectural pilasters and chasm stringcourse on the interior face
+    let face_z = z_wall_center + inward_dir * 0.28;
+    for px in [-7.0_f32, 7.0_f32] {
+        matte.push_box(
+            Vec3::new(px, y_base + CLEAR_HEIGHT * 0.5, face_z),
+            Vec3::new(0.68, CLEAR_HEIGHT, 0.24),
+            COL_BEAM,
+        );
+    }
+    matte.push_box(
+        Vec3::new(0.0, y_base + CLEAR_HEIGHT - 0.14, z_wall_center + inward_dir * 0.26),
+        Vec3::new(CHASM_HALF_WIDTH * 2.0, 0.28, 0.20),
+        COL_BEAM,
+    );
+}
+
+fn build_lod2(
+    chunk_floor_low64: u64,
+    chunk_gallery_low64: u64,
+    bounds: ChunkBounds,
+) -> BuiltChunkData {
+    let mut matte = MeshAccum::with_capacity(112);
     let mut metal = MeshAccum::with_capacity(32);
     let mut books = MeshAccum::with_capacity(32);
     let mut bulbs = MeshAccum::with_capacity(32);
@@ -276,9 +324,34 @@ fn build_lod2(chunk_floor_low64: u64, chunk_gallery_low64: u64) -> BuiltChunkDat
 
     let span_z = CHUNK_GALLERIES as f32 * GALLERY_LENGTH;
     let z_mid = (CHUNK_GALLERIES as f32 - 1.0) * 0.5 * GALLERY_LENGTH;
+    let full_w = (WALL_OFFSET + 0.24) * 2.0;
 
     for lf in 0..CHUNK_FLOORS {
         let y_base = lf as f32 * FLOOR_HEIGHT;
+        let is_bottom_floor = bounds.has_bottom && lf == 0;
+        let is_top_floor = bounds.has_top && lf == CHUNK_FLOORS - 1;
+
+        if is_bottom_floor {
+            matte.push_box(
+                Vec3::new(0.0, y_base - SLAB_THICKNESS * 0.5, z_mid),
+                Vec3::new(CHASM_HALF_WIDTH * 2.0, SLAB_THICKNESS, span_z),
+                COL_BOTTOM_TILE_A,
+            );
+        }
+        if is_top_floor {
+            matte.push_box(
+                Vec3::new(0.0, y_base + FLOOR_HEIGHT - SLAB_THICKNESS * 0.5, z_mid),
+                Vec3::new(full_w, SLAB_THICKNESS, span_z),
+                COL_BEAM,
+            );
+        }
+        if bounds.has_north_end {
+            push_end_wall(&mut matte, y_base, -GALLERY_LENGTH * 0.5 - 0.18, 1.0);
+        }
+        if bounds.has_south_end {
+            let south_z = (CHUNK_GALLERIES as f32 - 1.0) * GALLERY_LENGTH + GALLERY_LENGTH * 0.5 + 0.18;
+            push_end_wall(&mut matte, y_base, south_z, -1.0);
+        }
 
         for wing in [Wing::West, Wing::East] {
             let ws = wing.sign();
@@ -310,11 +383,13 @@ fn build_lod2(chunk_floor_low64: u64, chunk_gallery_low64: u64) -> BuiltChunkDat
                 Vec3::new(0.32, 2.66, span_z),
                 UNIFORM_BOOK_LOD_COLOR,
             );
-            metal.push_box(
-                Vec3::new(ws * (CHASM_HALF_WIDTH + 0.08), y_base + 1.05, z_mid),
-                Vec3::new(0.08, 0.10, span_z),
-                COL_IRON,
-            );
+            if !is_bottom_floor {
+                metal.push_box(
+                    Vec3::new(ws * (CHASM_HALF_WIDTH + 0.08), y_base + 1.05, z_mid),
+                    Vec3::new(0.08, 0.10, span_z),
+                    COL_IRON,
+                );
+            }
             for lg in [0, 2] {
                 let zc = lg as f32 * GALLERY_LENGTH + GALLERY_LENGTH * 0.5;
                 bulbs.push_box(
@@ -343,21 +418,74 @@ fn build_lod0_or_lod1(
     chunk_gallery_low64: u64,
     gallery_base_mod5: u8,
     lod: ChunkLod,
+    bounds: ChunkBounds,
     local_examined: &[LocalExaminedBook],
 ) -> BuiltChunkData {
     let is_lod0 = lod == ChunkLod::Lod0;
-    let mut matte = MeshAccum::with_capacity(if is_lod0 { 1600 } else { 700 });
+    let mut matte = MeshAccum::with_capacity(if is_lod0 { 1650 } else { 750 });
     let mut metal = MeshAccum::with_capacity(if is_lod0 { 500 } else { 120 });
     let mut books = MeshAccum::with_capacity(if is_lod0 { 14000 } else { 700 });
-    let mut bulbs = MeshAccum::with_capacity(48);
+    let mut bulbs = MeshAccum::with_capacity(64);
     let mut warm_glow = MeshAccum::with_capacity(16);
+    let full_w = (WALL_OFFSET + 0.24) * 2.0;
 
     for lf in 0..CHUNK_FLOORS {
         let y_base = lf as f32 * FLOOR_HEIGHT;
+        let is_bottom_floor = bounds.has_bottom && lf == 0;
+        let is_top_floor = bounds.has_top && lf == CHUNK_FLOORS - 1;
 
         for lg in 0..CHUNK_GALLERIES {
             let z_center = lg as f32 * GALLERY_LENGTH;
+            let seam_z = z_center - GALLERY_LENGTH * 0.5;
             let kiosk_here = ((gallery_base_mod5 as i64 + lg) % 5) == 0;
+
+            if is_bottom_floor {
+                // Solid tiled stone floor spanning the entire 28m chasm
+                let strip_w = (CHASM_HALF_WIDTH * 2.0) / 4.0;
+                for s in 0..4 {
+                    let sx = -CHASM_HALF_WIDTH + (s as f32 + 0.5) * strip_w;
+                    let col = if ((lg + s as i64) & 1) == 0 {
+                        COL_BOTTOM_TILE_A
+                    } else {
+                        COL_BOTTOM_TILE_B
+                    };
+                    matte.push_box(
+                        Vec3::new(sx, y_base - SLAB_THICKNESS * 0.5, z_center),
+                        Vec3::new(strip_w, SLAB_THICKNESS, GALLERY_LENGTH),
+                        col,
+                    );
+                }
+            }
+
+            if is_top_floor {
+                // Continuous solid library ceiling across walkways and 28m chasm
+                matte.push_box(
+                    Vec3::new(0.0, y_base + FLOOR_HEIGHT - SLAB_THICKNESS * 0.5, z_center),
+                    Vec3::new(full_w, SLAB_THICKNESS, GALLERY_LENGTH),
+                    COL_WALL,
+                );
+                // Transverse stone ceiling beam spanning the chasm
+                matte.push_box(
+                    Vec3::new(0.0, y_base + CLEAR_HEIGHT - 0.18, seam_z),
+                    Vec3::new(CHASM_HALF_WIDTH * 2.0, 0.36, 0.42),
+                    COL_BEAM,
+                );
+                // Overhead ceiling light strips across the top of the chasm
+                for lx in [-6.5_f32, 6.5_f32] {
+                    bulbs.push_box(
+                        Vec3::new(lx, y_base + CLEAR_HEIGHT - 0.07, z_center),
+                        Vec3::new(0.36, 0.1, 2.2),
+                        COL_BULB,
+                    );
+                }
+            }
+
+            if bounds.has_north_end && lg == 0 {
+                push_end_wall(&mut matte, y_base, z_center - GALLERY_LENGTH * 0.5 - 0.18, 1.0);
+            }
+            if bounds.has_south_end && lg == CHUNK_GALLERIES - 1 {
+                push_end_wall(&mut matte, y_base, z_center + GALLERY_LENGTH * 0.5 + 0.18, -1.0);
+            }
 
             let case_offsets: [f32; 4] = if kiosk_here {
                 [-4.0, -2.35, 2.35, 4.0]
@@ -382,29 +510,30 @@ fn build_lod0_or_lod1(
                     stone_col,
                 );
 
-                let rail_x = ws * (CHASM_HALF_WIDTH + 0.08);
-                metal.push_box(
-                    Vec3::new(rail_x, y_base + 1.05, z_center),
-                    Vec3::new(0.08, 0.08, GALLERY_LENGTH),
-                    COL_IRON,
-                );
-                metal.push_box(
-                    Vec3::new(rail_x, y_base + 0.55, z_center),
-                    Vec3::new(0.05, 0.05, GALLERY_LENGTH),
-                    COL_IRON,
-                );
-                if is_lod0 {
-                    for b in 0..10 {
-                        let bz = z_center - 4.5 + b as f32;
-                        metal.push_box(
-                            Vec3::new(rail_x, y_base + 0.525, bz),
-                            Vec3::new(0.05, 1.05, 0.05),
-                            COL_IRON,
-                        );
+                if !is_bottom_floor {
+                    let rail_x = ws * (CHASM_HALF_WIDTH + 0.08);
+                    metal.push_box(
+                        Vec3::new(rail_x, y_base + 1.05, z_center),
+                        Vec3::new(0.08, 0.08, GALLERY_LENGTH),
+                        COL_IRON,
+                    );
+                    metal.push_box(
+                        Vec3::new(rail_x, y_base + 0.55, z_center),
+                        Vec3::new(0.05, 0.05, GALLERY_LENGTH),
+                        COL_IRON,
+                    );
+                    if is_lod0 {
+                        for b in 0..10 {
+                            let bz = z_center - 4.5 + b as f32;
+                            metal.push_box(
+                                Vec3::new(rail_x, y_base + 0.525, bz),
+                                Vec3::new(0.05, 1.05, 0.05),
+                                COL_IRON,
+                            );
+                        }
                     }
                 }
 
-                let seam_z = z_center - GALLERY_LENGTH * 0.5;
                 matte.push_box(
                     Vec3::new(ws * (WALL_OFFSET - 0.2), y_base + CLEAR_HEIGHT * 0.5, seam_z),
                     Vec3::new(0.38, CLEAR_HEIGHT, 0.34),
@@ -462,6 +591,8 @@ fn build_lod0_or_lod1(
                             ws,
                             y_base,
                             z_center,
+                            is_bottom_floor,
+                            is_top_floor,
                         );
                     }
                 }
@@ -508,23 +639,29 @@ fn build_lod0_or_lod1(
                             let book_t = (slot_step * 0.86).min(0.048);
 
                             for vol in 0..BOOKS_PER_SHELF {
-                                let pull = if !local_examined.is_empty() {
-                                    let probe = LocalExaminedBook {
-                                        local_floor: lf as u8,
-                                        local_gallery: lg as u8,
-                                        wing,
-                                        bookcase: bc as u8,
-                                        shelf: sh as u8,
-                                        volume: vol as u8,
-                                    };
-                                    if local_examined.contains(&probe) {
-                                        0.04
-                                    } else {
-                                        0.0
+                                let mut pull = 0.0_f32;
+                                let mut is_missing = false;
+                                if !local_examined.is_empty() {
+                                    for entry in local_examined {
+                                        if entry.local_floor == lf as u8
+                                            && entry.local_gallery == lg as u8
+                                            && entry.wing == wing
+                                            && entry.bookcase == bc as u8
+                                            && entry.shelf == sh as u8
+                                            && entry.volume == vol as u8
+                                        {
+                                            if entry.missing {
+                                                is_missing = true;
+                                            } else {
+                                                pull = 0.04;
+                                            }
+                                            break;
+                                        }
                                     }
-                                } else {
-                                    0.0
-                                };
+                                }
+                                if is_missing {
+                                    continue;
+                                }
                                 let book_x = ws * WALL_OFFSET + face_sign * (0.24 + pull);
                                 let book_z =
                                     z_case - usable_width * 0.5 + (vol as f32 + 0.5) * slot_step;
@@ -566,6 +703,7 @@ fn build_lod0_or_lod1(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_kiosk_room_and_stairs_geometry(
     matte: &mut MeshAccum,
     metal: &mut MeshAccum,
@@ -574,6 +712,8 @@ fn build_kiosk_room_and_stairs_geometry(
     ws: f32,
     y_base: f32,
     z_center: f32,
+    is_bottom_floor: bool,
+    is_top_floor: bool,
 ) {
     let add = |acc: &mut MeshAccum,
                w: f32,
@@ -611,12 +751,33 @@ fn build_kiosk_room_and_stairs_geometry(
     add(metal, 0.04, 0.18, 0.44, 20.77, 1.08, -0.35, COL_BRASS);
     add(warm_glow, 0.06, 0.09, 0.36, 20.74, 1.08, -0.35, COL_WARM);
 
+    // Analog wall clock mounted above every Return Slot (strictly non-overlapping depth layers)
+    let clock_y = 2.42_f32;
+    let clock_z = -0.35_f32;
+    add(matte, 0.05, 0.80, 0.80, 21.265, clock_y, clock_z, COL_OAK);
+    add(metal, 0.02, 0.72, 0.72, 21.230, clock_y, clock_z, COL_BRASS);
+    add(matte, 0.02, 0.64, 0.64, 21.210, clock_y, clock_z, COL_CLOCK_FACE);
+    for h in 0..12 {
+        let ang = (h as f32) * std::f32::consts::TAU / 12.0;
+        let dy = ang.cos() * 0.245;
+        let dz = ws * ang.sin() * 0.245;
+        let (th, td) = if h == 0 || h == 6 {
+            (0.065, 0.026)
+        } else if h == 3 || h == 9 {
+            (0.026, 0.065)
+        } else {
+            (0.028, 0.028)
+        };
+        add(metal, 0.016, th, td, 21.192, clock_y + dy, clock_z + dz, COL_IRON);
+    }
+    // Vestibule ceiling bulb illuminating the Return Slot & analog clock
+    add(bulbs, 0.30, 0.10, 1.4, 20.2, CLEAR_HEIGHT - 0.08, -0.35, COL_BULB);
+
     add(matte, 7.0, SLAB_THICKNESS, 5.3, 24.9, -SLAB_THICKNESS * 0.5, 1.95, COL_STONE_A);
     add(matte, 0.24, CLEAR_HEIGHT, 5.3, 28.45, CLEAR_HEIGHT * 0.5, 1.95, COL_WALL);
     add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, 4.65, COL_WALL);
     add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, -0.7, COL_WALL);
     add(bulbs, 1.8, 0.1, 0.32, 24.9, CLEAR_HEIGHT - 0.08, 2.0, COL_BULB);
-    add(warm_glow, 0.12, 0.12, 0.12, 22.0, 2.2, 2.5, COL_WARM);
 
     let beds: [(f32, f32, bool); 4] = [
         (23.0, 3.9, false),
@@ -654,6 +815,32 @@ fn build_kiosk_room_and_stairs_geometry(
     add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, -4.65, COL_WALL);
     add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, -1.35, COL_WALL);
     add(matte, 0.24, CLEAR_HEIGHT, 3.3, 28.45, CLEAR_HEIGHT * 0.5, -3.0, COL_WALL);
+
+    if is_bottom_floor {
+        // Solid stone foundation beneath the bottom-floor stairwell
+        add(matte, 7.0, SLAB_THICKNESS, 3.4, 24.9, -SLAB_THICKNESS * 0.5, -3.0, COL_STONE_A);
+    }
+
+    if is_top_floor {
+        // Solid ceiling slab capping the vestibule, sleeping room, and stairwell
+        add(
+            matte,
+            9.6,
+            SLAB_THICKNESS,
+            9.6,
+            23.9,
+            FLOOR_HEIGHT - SLAB_THICKNESS * 0.5,
+            0.0,
+            COL_WALL,
+        );
+        // Guardrail across the unused ascending stair bay on the top floor
+        add(metal, 0.08, 0.08, 1.5, 21.45, 1.05, -3.75, COL_IRON);
+        add(metal, 0.05, 0.05, 1.5, 21.45, 0.55, -3.75, COL_IRON);
+        for pz in [-4.35_f32, -3.75_f32, -3.15_f32] {
+            add(metal, 0.05, 1.05, 0.05, 21.45, 0.525, pz, COL_IRON);
+        }
+        return;
+    }
 
     const STEPS: usize = 12;
     let step_run = (STAIR_LANDING_X - STAIR_START_X) / STEPS as f32;

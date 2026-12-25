@@ -4,31 +4,86 @@ mod constants;
 mod coord;
 mod prng;
 mod save;
+mod settings;
 mod story;
 mod ui;
+#[cfg(test)]
 mod word_scanner;
 mod world;
 
 use crate::audio::setup_audio_bank;
 use crate::babel::BabelLibraryEngine;
 use crate::prng::generate_random_seed;
-use crate::save::{format_clock, load_from_disk, SaveData};
+use crate::save::{format_clock, load_from_disk, SaveData, SpawnPreset};
+use crate::settings::UserSettings;
 use crate::story::generate_life_story;
 use crate::ui::{
     despawn_modals, gameplay_input_system, modal_button_system, rebuild_active_modal_system,
-    setup_hud, title_typing_system, update_hud_system, BookReaderState, JournalUiState,
-    PauseUiState, ReturnSlotState, TitleInputState,
+    setup_hud, tick_return_slot_drop_system, title_typing_system, update_hud_system,
+    BookReaderState, JournalUiState, PauseUiState, ReturnSlotState, TitleInputState,
 };
 use crate::world::{
     day_night_and_time_system, frame_pacer_system, player_movement_system, raycast_hover_system,
-    setup_world_scene, stream_chunks_system, sync_cursor_grab_system,
-    update_refresh_rate_cap_system, ChunkManager, CursorReleaseState, DailyExaminedBooks,
-    FadePhase, FramePacer, GameMode, GameSession, PendingFadeAction, PlayerState,
+    setup_world_scene, stream_chunks_system, sync_cursor_grab_system, update_analog_clocks_system,
+    update_held_and_falling_books_system, update_refresh_rate_cap_system, ChunkManager,
+    CursorReleaseState, DailyExaminedBooks, FadePhase, FallingBookPool, FramePacer, GameMode,
+    GameSession, PendingFadeAction, PlayerState,
 };
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
 
+fn parse_cli_spawn() -> SpawnPreset {
+    let mut args = std::env::args().skip(1);
+    let mut preset = SpawnPreset::default();
+
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            println!("A Short Stay in a Library");
+            println!();
+            println!("USAGE:");
+            println!("  a_short_stay_in_a_library [--spawn <location>]");
+            println!();
+            println!("OPTIONS:");
+            println!("  --spawn <loc>   Override starting location when beginning a new game.");
+            println!("                  Values: bottom, top, north, south, west, east, center");
+            println!("                  Aliases: north-end, south-end, west-wing, east-wing");
+            println!("                  Combine any with commas or hyphens, e.g.:");
+            println!("                    --spawn bottom");
+            println!("                    --spawn top");
+            println!("                    --spawn north");
+            println!("                    --spawn south");
+            println!("                    --spawn bottom,north");
+            println!("                    --spawn top-south");
+            std::process::exit(0);
+        } else if let Some(val) = arg.strip_prefix("--spawn=") {
+            match SpawnPreset::parse(val) {
+                Ok(p) => preset = p,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(2);
+                }
+            }
+        } else if arg == "--spawn" {
+            let Some(val) = args.next() else {
+                eprintln!("Error: --spawn requires a value (e.g. bottom, top, north, south)");
+                std::process::exit(2);
+            };
+            match SpawnPreset::parse(&val) {
+                Ok(p) => preset = p,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+
+    preset
+}
+
 fn main() {
+    let spawn_preset = parse_cli_spawn();
+    let user_settings = UserSettings::load();
     let existing = load_from_disk();
     let (preview_seed, preview_name, preview_target, has_existing, existing_summary) =
         if let Some(ref s) = existing {
@@ -38,7 +93,7 @@ fn main() {
                 Some(s.target_address.clone()),
                 true,
                 format!(
-                    "{} · {}",
+                    "{} | {}",
                     s.custom_name.as_str(),
                     format_clock(s.time_of_day_seconds)
                 ),
@@ -50,10 +105,11 @@ fn main() {
     let preview_story = generate_life_story(&preview_seed, &preview_name);
     let engine = BabelLibraryEngine::new(preview_seed.clone(), preview_story, preview_target);
     let initial_save = existing.unwrap_or_else(|| {
-        SaveData::new(
+        SaveData::new_with_spawn(
             &preview_seed,
             &engine.life_story.profile.full_name,
             engine.target_address.clone(),
+            spawn_preset,
         )
     });
 
@@ -72,6 +128,8 @@ fn main() {
         ))
         .init_state::<GameMode>()
         .insert_resource(ClearColor(Color::srgb(0.85, 0.80, 0.72)))
+        .insert_resource(spawn_preset)
+        .insert_resource(user_settings)
         .insert_resource(GameSession {
             engine,
             save: initial_save,
@@ -88,6 +146,7 @@ fn main() {
         })
         .insert_resource(PlayerState::default())
         .insert_resource(ChunkManager::default())
+        .insert_resource(FallingBookPool::default())
         .insert_resource(CursorReleaseState::default())
         .insert_resource(FramePacer::default())
         .insert_resource(TitleInputState {
@@ -106,17 +165,26 @@ fn main() {
         .add_systems(
             Update,
             (
-                update_refresh_rate_cap_system,
-                sync_cursor_grab_system,
-                player_movement_system,
-                stream_chunks_system,
-                day_night_and_time_system,
-                raycast_hover_system,
-                gameplay_input_system,
-                title_typing_system,
-                rebuild_active_modal_system,
-                modal_button_system,
-                update_hud_system,
+                (
+                    update_refresh_rate_cap_system,
+                    sync_cursor_grab_system,
+                    player_movement_system,
+                    stream_chunks_system,
+                    day_night_and_time_system,
+                    update_analog_clocks_system,
+                    update_held_and_falling_books_system,
+                    tick_return_slot_drop_system,
+                )
+                    .chain(),
+                (
+                    raycast_hover_system,
+                    gameplay_input_system,
+                    title_typing_system,
+                    rebuild_active_modal_system,
+                    modal_button_system,
+                    update_hud_system,
+                )
+                    .chain(),
             )
                 .chain(),
         )
@@ -134,7 +202,8 @@ mod tests {
     use crate::coord::{LibraryAxis, AXIS_LIMBS};
     use crate::save::{
         compute_bed_wake_time, get_daylight_factor, is_library_dark, next_morning_time,
-        SECONDS_PER_DAY, STATIC_SAVE_FILE_BYTES,
+        SavedPosition, SpawnCorridor, SpawnPreset, SpawnVertical, SECONDS_PER_DAY,
+        STATIC_SAVE_FILE_BYTES,
     };
     use crate::story::{export_life_story_text, verify_life_story};
     use crate::word_scanner::scan_accidental_words;
@@ -179,6 +248,54 @@ mod tests {
     }
 
     #[test]
+    fn library_boundaries_clamp_cleanly_and_spawn_presets_parse() {
+        let mut bottom = LibraryAxis::zero();
+        assert!(bottom.is_min());
+        assert!(!bottom.is_max());
+        assert_eq!(bottom.dist_from_min(), Some(0));
+        assert_eq!(bottom.dist_from_max(), None);
+        assert!(!bottom.is_valid_offset(-1));
+        assert!(bottom.is_valid_offset(1));
+        assert_eq!(bottom.saturating_add_i64(-10), 0);
+        assert!(bottom.is_min());
+
+        let mut top = LibraryAxis::max_value();
+        assert!(top.is_max());
+        assert!(!top.is_min());
+        assert_eq!(top.dist_from_max(), Some(0));
+        assert_eq!(top.dist_from_min(), None);
+        assert!(!top.is_valid_offset(1));
+        assert!(top.is_valid_offset(-1));
+        assert_eq!(top.saturating_add_i64(10), 0);
+        assert!(top.is_max());
+        assert_eq!(top.saturating_add_i64(-3), -3);
+        assert_eq!(top.dist_from_max(), Some(3));
+
+        let mid = LibraryAxis::midpoint_kiosk();
+        assert!(mid.is_kiosk());
+        assert_eq!(mid.dist_from_min(), None);
+        assert_eq!(mid.dist_from_max(), None);
+
+        let p_bn = SpawnPreset::parse("bottom,north-end").unwrap();
+        assert_eq!(p_bn.vertical, SpawnVertical::Bottom);
+        assert_eq!(p_bn.corridor, SpawnCorridor::North);
+        let pos_bn = SavedPosition::from_spawn_preset(p_bn);
+        assert!(pos_bn.floor.is_min());
+        assert!(pos_bn.gallery.is_min());
+
+        let p_ts = SpawnPreset::parse("top-south-east").unwrap();
+        assert_eq!(p_ts.vertical, SpawnVertical::Top);
+        assert_eq!(p_ts.corridor, SpawnCorridor::South);
+        assert_eq!(p_ts.wing, Some(Wing::East));
+        let pos_ts = SavedPosition::from_spawn_preset(p_ts);
+        assert!(pos_ts.floor.is_max());
+        assert!(pos_ts.gallery.is_max());
+        assert_eq!(pos_ts.wing, Wing::East);
+
+        assert!(SpawnPreset::parse("invalid-place").is_err());
+    }
+
+    #[test]
     fn daily_examined_books_is_bounded_and_resets_daily() {
         let origin_f = LibraryAxis::zero();
         let origin_g = LibraryAxis::zero();
@@ -197,6 +314,19 @@ mod tests {
             daily.mark_addr(&addr);
         }
         assert!(daily.contains_rel(0, (DAILY_EXAMINED_CAP + 39) as i64, Wing::West, 0, 0, 0));
+        let taken_addr = BookAddress {
+            floor: origin_f.clone(),
+            gallery: origin_g.with_offset((DAILY_EXAMINED_CAP + 39) as i64),
+            wing: Wing::West,
+            bookcase: 0,
+            shelf: 0,
+            volume: 0,
+        };
+        assert!(daily.set_missing_addr(&taken_addr, true));
+        assert_eq!(
+            daily.state_rel(0, (DAILY_EXAMINED_CAP + 39) as i64, Wing::West, 0, 0, 0),
+            Some(true)
+        );
         assert!(daily.reset_daily_at(&origin_f, &origin_g));
         assert!(!daily.contains_rel(0, (DAILY_EXAMINED_CAP + 39) as i64, Wing::West, 0, 0, 0));
     }
@@ -288,14 +418,18 @@ mod tests {
         assert_eq!(get_daylight_factor(late_night), 0.0);
         assert!(is_library_dark(late_night));
 
-        let (wake_dark, woke_morning) = compute_bed_wake_time(late_night);
-        assert!(woke_morning);
+        let (wake_dark, was_dark) = compute_bed_wake_time(late_night);
+        assert!(was_dark);
+        assert_eq!(wake_dark, 6.5 * 3600.0);
         assert_eq!(get_daylight_factor(wake_dark), 1.0);
         assert!((0.0..SECONDS_PER_DAY).contains(&wake_dark));
 
-        let (wake_day, woke_morning_day) = compute_bed_wake_time(10.0 * 3600.0);
-        assert!(!woke_morning_day);
-        assert_eq!(wake_day, 18.0 * 3600.0);
+        let (wake_day, was_dark_day) = compute_bed_wake_time(10.0 * 3600.0);
+        assert!(!was_dark_day);
+        assert_eq!(wake_day, 6.5 * 3600.0);
+
+        let (wake_afternoon, _) = compute_bed_wake_time(17.25 * 3600.0);
+        assert_eq!(wake_afternoon, 6.5 * 3600.0);
 
         let after_death = next_morning_time();
         assert_eq!(get_daylight_factor(after_death), 1.0);
@@ -309,5 +443,62 @@ mod tests {
         assert!(hits.contains(&"light".to_string()));
         assert!(hits.contains(&"hell".to_string()));
         assert!(hits.contains(&"library".to_string()));
+    }
+
+    #[test]
+    fn user_settings_default_fps_off_and_keybinds_rebind_cleanly() {
+        use crate::settings::{key_to_name, name_to_key, ControlAction, UserSettings};
+
+        let mut s = UserSettings::default();
+        assert!(!s.show_fps);
+        assert_eq!(s.keys.get(ControlAction::Jump), KeyCode::Space);
+        assert_eq!(s.keys.get(ControlAction::TakeBook), KeyCode::KeyT);
+
+        s.keys.set(ControlAction::Jump, KeyCode::KeyF);
+        assert_eq!(s.keys.get(ControlAction::Jump), KeyCode::KeyF);
+        assert_eq!(name_to_key(key_to_name(KeyCode::KeyF)), Some(KeyCode::KeyF));
+        assert_eq!(name_to_key(key_to_name(KeyCode::ShiftLeft)), Some(KeyCode::ShiftLeft));
+    }
+
+    #[test]
+    fn hand_slot_and_satchel_stow_and_serialize_at_static_size() {
+        use crate::save::{FixedStr, SatchelBook, MAX_SATCHEL_SIZE};
+
+        let story = generate_life_story("hand-test-1", "soren");
+        let engine = BabelLibraryEngine::new("hand-test-1".into(), story, None);
+        let mut save = SaveData::new("hand-test-1", "soren", engine.target_address.clone());
+
+        let make_book = |v: u8| SatchelBook {
+            address: BookAddress {
+                floor: LibraryAxis::midpoint_kiosk(),
+                gallery: LibraryAxis::midpoint_kiosk(),
+                wing: Wing::West,
+                bookcase: 0,
+                shelf: 0,
+                volume: v,
+            },
+            spine_text: FixedStr::from_str_trunc("test"),
+        };
+
+        // Taking a 1st book puts it in hand; taking a 2nd stows the 1st into satchel
+        assert!(save.take_into_hand(make_book(0)));
+        assert_eq!(save.in_hand.as_ref().unwrap().address.volume, 0);
+        assert_eq!(save.satchel_count(), 0);
+
+        for v in 1..=MAX_SATCHEL_SIZE as u8 {
+            assert!(save.take_into_hand(make_book(v)));
+        }
+        assert_eq!(save.satchel_count(), MAX_SATCHEL_SIZE);
+        assert_eq!(save.in_hand.as_ref().unwrap().address.volume, MAX_SATCHEL_SIZE as u8);
+        // Satchel full -> stowing fails and keeps book in hand
+        assert!(save.stow_hand_to_satchel().is_err());
+        assert!(save.in_hand.is_some());
+
+        let mut buf = Vec::new();
+        save.write_binary(&mut buf).unwrap();
+        assert_eq!(buf.len(), STATIC_SAVE_FILE_BYTES);
+        let restored = SaveData::read_binary(&mut &buf[..]).unwrap();
+        assert_eq!(restored.in_hand, save.in_hand);
+        assert_eq!(restored.satchel, save.satchel);
     }
 }

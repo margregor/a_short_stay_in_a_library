@@ -111,7 +111,7 @@ impl BookAddress {
     /// Shelf-local label (never shows overflowing floor/gallery counters).
     pub fn format_local(&self) -> String {
         format!(
-            "{} Wing · Case {} · Shelf {} · Volume {}",
+            "{} Wing | Case {} | Shelf {} | Volume {}",
             self.wing.name(),
             self.bookcase + 1,
             self.shelf + 1,

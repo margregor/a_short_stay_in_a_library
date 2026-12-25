@@ -3,18 +3,19 @@ pub mod chunk_mesh;
 use crate::audio::AudioBank;
 use crate::babel::BabelLibraryEngine;
 use crate::constants::{
-    BookAddress, Wing, BOOKCASES_PER_GALLERY, BOOKS_PER_SHELF, CHASM_HALF_WIDTH, EYE_HEIGHT,
-    FLOOR_HEIGHT, GALLERY_LENGTH, ROOM_OUTER, SHELVES_PER_BOOKCASE, STAIR_END_X, STAIR_LANDING_X,
-    STAIR_START_X, VESTIBULE_OUTER, WALL_OFFSET,
+    BookAddress, Wing, BOOKCASES_PER_GALLERY, BOOKS_PER_SHELF, CHASM_HALF_WIDTH, CLEAR_HEIGHT,
+    EYE_HEIGHT, FLOOR_HEIGHT, GALLERY_LENGTH, ROOM_OUTER, SHELVES_PER_BOOKCASE, STAIR_END_X,
+    STAIR_LANDING_X, STAIR_START_X, VESTIBULE_OUTER, WALL_OFFSET,
 };
 use crate::coord::LibraryAxis;
 use crate::save::{
-    compute_bed_wake_time, format_clock, get_daylight_factor, next_morning_time,
-    save_to_disk_async, SaveData, SECONDS_PER_DAY,
+    compute_bed_wake_time, get_daylight_factor, next_morning_time, save_to_disk_async, SatchelBook,
+    SaveData, MAX_SATCHEL_SIZE, SECONDS_PER_DAY,
 };
+use crate::settings::UserSettings;
 use crate::world::chunk_mesh::{
-    build_chunk_data, BuiltChunkData, ChunkLod, LocalExaminedBook, CHUNK_FLOORS, CHUNK_GALLERIES,
-    CHUNK_RADIUS_Y, CHUNK_RADIUS_Z,
+    build_chunk_data, BuiltChunkData, ChunkBounds, ChunkLod, LocalExaminedBook, CHUNK_FLOORS,
+    CHUNK_GALLERIES, CHUNK_RADIUS_Y, CHUNK_RADIUS_Z, UNIFORM_BOOK_COLOR,
 };
 use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
@@ -24,10 +25,16 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
-/// 180 simulated seconds per real second (~8 real min per 24h cycle).
-pub const SIM_SECONDS_PER_REAL_SECOND: f32 = 180.0;
+/// Real-time 1:1 clock (1 simulated second per 1 real second).
+pub const SIM_SECONDS_PER_REAL_SECOND: f32 = 1.0;
 
-/// Fixed static capacity for books marked as examined during the current day.
+const JUMP_VELOCITY: f32 = 6.7;
+const WALK_GRAVITY: f32 = 16.5;
+const RAILING_TOP_Y: f32 = 1.09;
+const RAILING_INNER_X: f32 = CHASM_HALF_WIDTH - 0.06; // 13.94m (chasm-side edge of standable rail)
+const RAILING_OUTER_X: f32 = CHASM_HALF_WIDTH + 0.28; // 14.28m (walkway-side edge of standable rail)
+
+/// Fixed static capacity for books examined or removed from shelves during the current day.
 /// Stored relative to the day's starting 3.18M-bit origin so memory stays strictly static (~808 KB)
 /// and resets cleanly every morning.
 pub const DAILY_EXAMINED_CAP: usize = 512;
@@ -40,6 +47,7 @@ pub struct RelativeExaminedSlot {
     pub bookcase: u8,
     pub shelf: u8,
     pub volume: u8,
+    pub missing: bool,
 }
 
 #[derive(Resource, Clone)]
@@ -71,6 +79,31 @@ impl DailyExaminedBooks {
         had_any
     }
 
+    /// Returns `None` if untouched, `Some(false)` if examined (pulled out), `Some(true)` if missing from shelf.
+    pub fn state_rel(
+        &self,
+        df: i64,
+        dg: i64,
+        wing: Wing,
+        bookcase: u8,
+        shelf: u8,
+        volume: u8,
+    ) -> Option<bool> {
+        for s in self.slots.iter().flatten() {
+            if s.df == df
+                && s.dg == dg
+                && s.wing == wing
+                && s.bookcase == bookcase
+                && s.shelf == shelf
+                && s.volume == volume
+            {
+                return Some(s.missing);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub fn contains_rel(
         &self,
         df: i64,
@@ -80,15 +113,8 @@ impl DailyExaminedBooks {
         shelf: u8,
         volume: u8,
     ) -> bool {
-        let probe = RelativeExaminedSlot {
-            df,
-            dg,
-            wing,
-            bookcase,
-            shelf,
-            volume,
-        };
-        self.slots.iter().any(|s| *s == Some(probe))
+        self.state_rel(df, dg, wing, bookcase, shelf, volume)
+            .is_some()
     }
 
     pub fn mark_addr(&mut self, addr: &BookAddress) -> bool {
@@ -98,18 +124,61 @@ impl DailyExaminedBooks {
         let Some(dg) = addr.gallery.signed_diff_from(&self.day_origin_gallery) else {
             return false;
         };
-        let slot = RelativeExaminedSlot {
+        for s in self.slots.iter().flatten() {
+            if s.df == df
+                && s.dg == dg
+                && s.wing == addr.wing
+                && s.bookcase == addr.bookcase
+                && s.shelf == addr.shelf
+                && s.volume == addr.volume
+            {
+                return false;
+            }
+        }
+        self.slots[self.cursor] = Some(RelativeExaminedSlot {
             df,
             dg,
             wing: addr.wing,
             bookcase: addr.bookcase,
             shelf: addr.shelf,
             volume: addr.volume,
-        };
-        if self.slots.iter().any(|s| *s == Some(slot)) {
+            missing: false,
+        });
+        self.cursor = (self.cursor + 1) % DAILY_EXAMINED_CAP;
+        true
+    }
+
+    pub fn set_missing_addr(&mut self, addr: &BookAddress, missing: bool) -> bool {
+        let Some(df) = addr.floor.signed_diff_from(&self.day_origin_floor) else {
             return false;
+        };
+        let Some(dg) = addr.gallery.signed_diff_from(&self.day_origin_gallery) else {
+            return false;
+        };
+        for slot in self.slots.iter_mut() {
+            if let Some(s) = slot {
+                if s.df == df
+                    && s.dg == dg
+                    && s.wing == addr.wing
+                    && s.bookcase == addr.bookcase
+                    && s.shelf == addr.shelf
+                    && s.volume == addr.volume
+                {
+                    let changed = s.missing != missing;
+                    s.missing = missing;
+                    return changed;
+                }
+            }
         }
-        self.slots[self.cursor] = Some(slot);
+        self.slots[self.cursor] = Some(RelativeExaminedSlot {
+            df,
+            dg,
+            wing: addr.wing,
+            bookcase: addr.bookcase,
+            shelf: addr.shelf,
+            volume: addr.volume,
+            missing,
+        });
         self.cursor = (self.cursor + 1) % DAILY_EXAMINED_CAP;
         true
     }
@@ -118,6 +187,10 @@ impl DailyExaminedBooks {
         &self,
         chunk_floor_low64: u64,
         chunk_gallery_low64: u64,
+        player_floor: &LibraryAxis,
+        player_gallery: &LibraryAxis,
+        in_hand: &Option<SatchelBook>,
+        satchel: &[Option<SatchelBook>; MAX_SATCHEL_SIZE],
     ) -> Vec<LocalExaminedBook> {
         let origin_f_low = self.day_origin_floor.low64();
         let origin_g_low = self.day_origin_gallery.low64();
@@ -138,9 +211,54 @@ impl DailyExaminedBooks {
                     bookcase: s.bookcase,
                     shelf: s.shelf,
                     volume: s.volume,
+                    missing: s.missing,
                 });
             }
         }
+
+        // Any book currently held in hand or carried in the satchel is always missing from its shelf
+        let pf_low = player_floor.low64();
+        let pg_low = player_gallery.low64();
+        for b in in_hand.iter().chain(satchel.iter().flatten()) {
+            let Some(df) = b.address.floor.signed_diff_from(player_floor) else {
+                continue;
+            };
+            let Some(dg) = b.address.gallery.signed_diff_from(player_gallery) else {
+                continue;
+            };
+            let abs_f_low = pf_low.wrapping_add(df as u64);
+            let abs_g_low = pg_low.wrapping_add(dg as u64);
+            let lf = abs_f_low.wrapping_sub(chunk_f_start) as i64;
+            let lg = abs_g_low.wrapping_sub(chunk_g_start) as i64;
+            if (0..CHUNK_FLOORS).contains(&lf) && (0..CHUNK_GALLERIES).contains(&lg) {
+                let mut updated = false;
+                for existing in out.iter_mut() {
+                    if existing.local_floor == lf as u8
+                        && existing.local_gallery == lg as u8
+                        && existing.wing == b.address.wing
+                        && existing.bookcase == b.address.bookcase
+                        && existing.shelf == b.address.shelf
+                        && existing.volume == b.address.volume
+                    {
+                        existing.missing = true;
+                        updated = true;
+                        break;
+                    }
+                }
+                if !updated {
+                    out.push(LocalExaminedBook {
+                        local_floor: lf as u8,
+                        local_gallery: lg as u8,
+                        wing: b.address.wing,
+                        bookcase: b.address.bookcase,
+                        shelf: b.address.shelf,
+                        volume: b.address.volume,
+                        missing: true,
+                    });
+                }
+            }
+        }
+
         out
     }
 }
@@ -195,7 +313,7 @@ pub struct PendingFadeAction {
 
 pub enum FadeAction {
     BedSleep,
-    FatalFallRespawn { wing: Wing },
+    FatalFallRespawn,
 }
 
 /// Strictly static-size player state covering the full 29^1,312,000 Library (3,186,880 bits/axis).
@@ -215,7 +333,8 @@ pub struct PlayerState {
     pub sensitivity: f32,
     pub walk_bob_phase: f32,
     pub footstep_half: bool,
-    pub can_vault_railing: bool,
+    pub vel_y: f32,
+    pub is_grounded: bool,
     pub hover: Option<HoverTarget>,
 
     pub is_falling: bool,
@@ -224,15 +343,14 @@ pub struct PlayerState {
     pub air_vel_z: f32,
     pub fall_elapsed: f32,
     pub fall_distance_meters: f32,
-    pub fall_floor_remainder: f32,
     pub attract_time: f32,
 }
 
 impl Default for PlayerState {
     fn default() -> Self {
         Self {
-            floor: LibraryAxis::zero(),
-            gallery: LibraryAxis::zero(),
+            floor: LibraryAxis::midpoint_kiosk(),
+            gallery: LibraryAxis::midpoint_kiosk(),
             day_rel_floor: 0,
             day_rel_gallery: 0,
             wing: Wing::West,
@@ -244,7 +362,8 @@ impl Default for PlayerState {
             sensitivity: 0.0022,
             walk_bob_phase: 0.0,
             footstep_half: false,
-            can_vault_railing: false,
+            vel_y: 0.0,
+            is_grounded: true,
             hover: None,
             is_falling: false,
             fall_velocity: 0.0,
@@ -252,7 +371,6 @@ impl Default for PlayerState {
             air_vel_z: 0.0,
             fall_elapsed: 0.0,
             fall_distance_meters: 0.0,
-            fall_floor_remainder: 0.0,
             attract_time: 0.0,
         }
     }
@@ -265,53 +383,139 @@ impl PlayerState {
         self.day_rel_floor = 0;
         self.day_rel_gallery = 0;
         self.wing = save.position.wing;
-        let min_abs = CHASM_HALF_WIDTH + 0.5;
         let max_abs = if self.gallery.is_kiosk() {
             ROOM_OUTER - 0.5
         } else {
             WALL_OFFSET - 0.95
         };
-        let clamped_abs = save.position.local_x.abs().clamp(min_abs, max_abs);
-        self.local_x = self.wing.sign() * clamped_abs;
+        if self.floor.is_min() {
+            self.local_x = save.position.local_x.clamp(-max_abs, max_abs);
+            self.wing = if self.local_x < 0.0 {
+                Wing::West
+            } else {
+                Wing::East
+            };
+        } else {
+            let min_abs = CHASM_HALF_WIDTH + 0.5;
+            let clamped_abs = save.position.local_x.abs().clamp(min_abs, max_abs);
+            self.local_x = self.wing.sign() * clamped_abs;
+        }
         self.local_y = 0.0;
-        self.local_z = save
-            .position
-            .local_z
-            .clamp(-GALLERY_LENGTH * 0.49, GALLERY_LENGTH * 0.49);
+        let min_z = if self.gallery.is_min() {
+            -GALLERY_LENGTH * 0.5 + 0.58
+        } else {
+            -GALLERY_LENGTH * 0.49
+        };
+        let max_z = if self.gallery.is_max() {
+            GALLERY_LENGTH * 0.5 - 0.58
+        } else {
+            GALLERY_LENGTH * 0.49
+        };
+        self.local_z = save.position.local_z.clamp(min_z, max_z);
         self.yaw = save.position.yaw;
         self.pitch = save.position.pitch;
+        self.vel_y = 0.0;
+        self.is_grounded = true;
         self.is_falling = false;
         self.fall_velocity = 0.0;
         self.air_vel_x = 0.0;
         self.air_vel_z = 0.0;
         self.fall_elapsed = 0.0;
         self.fall_distance_meters = 0.0;
-        self.fall_floor_remainder = 0.0;
     }
 
     pub fn step_floor(&mut self, delta: i64) {
-        self.floor.add_i64(delta);
-        self.day_rel_floor = self.day_rel_floor.saturating_add(delta);
+        let actual = self.floor.saturating_add_i64(delta);
+        self.day_rel_floor = self.day_rel_floor.saturating_add(actual);
     }
 
     pub fn step_gallery(&mut self, delta: i64) {
-        self.gallery.add_i64(delta);
-        self.day_rel_gallery = self.day_rel_gallery.saturating_add(delta);
+        let actual = self.gallery.saturating_add_i64(delta);
+        self.day_rel_gallery = self.day_rel_gallery.saturating_add(actual);
     }
 
     pub fn is_fall_fatal(&self) -> bool {
         self.fall_distance_meters >= 11.0 || self.fall_velocity >= 15.0
     }
 
-    pub fn grabbable_edge(&self) -> Option<Wing> {
-        if self.local_x <= -(CHASM_HALF_WIDTH - 2.1) {
-            Some(Wing::West)
-        } else if self.local_x >= (CHASM_HALF_WIDTH - 2.1) {
-            Some(Wing::East)
-        } else {
-            None
+    pub fn is_at_chasm_edge(&self) -> bool {
+        !self.floor.is_min() && (self.is_falling || self.local_x.abs() <= CHASM_HALF_WIDTH + 1.65)
+    }
+}
+
+pub const MAX_FALLING_BOOKS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub struct FallingBookState {
+    pub active: bool,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub rot: Quat,
+    pub ang_vel: Vec3,
+    pub age: f32,
+}
+
+impl Default for FallingBookState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            pos: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            ang_vel: Vec3::ZERO,
+            age: 0.0,
         }
     }
+}
+
+/// Strictly static-size 8-slot pool of physically tumbling books dropped into the chasm.
+#[derive(Resource)]
+pub struct FallingBookPool {
+    pub slots: [FallingBookState; MAX_FALLING_BOOKS],
+    pub cursor: usize,
+    pub last_floor_low64: u64,
+    pub last_gallery_low64: u64,
+    pub initialized_origin: bool,
+}
+
+impl Default for FallingBookPool {
+    fn default() -> Self {
+        Self {
+            slots: [FallingBookState::default(); MAX_FALLING_BOOKS],
+            cursor: 0,
+            last_floor_low64: 0,
+            last_gallery_low64: 0,
+            initialized_origin: false,
+        }
+    }
+}
+
+impl FallingBookPool {
+    pub fn clear(&mut self) {
+        self.slots = [FallingBookState::default(); MAX_FALLING_BOOKS];
+        self.initialized_origin = false;
+    }
+
+    pub fn toss_book(&mut self, origin: Vec3, velocity: Vec3, rot: Quat) {
+        let spin_sign = if (self.cursor & 1) == 0 { 1.0 } else { -1.0 };
+        self.slots[self.cursor] = FallingBookState {
+            active: true,
+            pos: origin,
+            vel: velocity,
+            rot,
+            ang_vel: Vec3::new(3.2 * spin_sign, 1.8 * -spin_sign, 2.4 * spin_sign),
+            age: 0.0,
+        };
+        self.cursor = (self.cursor + 1) % MAX_FALLING_BOOKS;
+    }
+}
+
+#[derive(Component)]
+pub struct HeldBookModel;
+
+#[derive(Component)]
+pub struct FallingBookEntity {
+    pub slot: usize,
 }
 
 #[derive(Component)]
@@ -319,6 +523,9 @@ pub struct PlayerCamera;
 
 #[derive(Component)]
 pub struct SunLight;
+
+#[derive(Component)]
+pub struct FillSunLight;
 
 #[derive(Component)]
 pub struct PlayerFillLight;
@@ -372,8 +579,29 @@ impl ChunkManager {
     }
 }
 
+#[derive(Component)]
+pub struct AnalogClockRig {
+    pub wing: Wing,
+}
+
+#[derive(Component)]
+pub struct ClockHourHand {
+    pub wing: Wing,
+}
+
+#[derive(Component)]
+pub struct ClockMinuteHand {
+    pub wing: Wing,
+}
+
+#[derive(Component)]
+pub struct ClockSecondHand {
+    pub wing: Wing,
+}
+
 pub fn setup_world_scene(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let matte = materials.add(StandardMaterial {
@@ -414,21 +642,150 @@ pub fn setup_world_scene(
         warm_glow,
     });
 
+    // Reusable live 3D analog clock hand assemblies (one for West Wing, one for East Wing)
+    let hand_dark_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.08, 0.07, 0.07),
+        perceptual_roughness: 0.4,
+        metallic: 0.5,
+        ..default()
+    });
+    let hand_brass_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.76, 0.22, 0.16),
+        perceptual_roughness: 0.35,
+        metallic: 0.4,
+        ..default()
+    });
+    let hub_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.72, 0.52, 0.20),
+        perceptual_roughness: 0.3,
+        metallic: 0.8,
+        ..default()
+    });
+    let hour_mesh = meshes.add(Cuboid::new(0.010, 0.165, 0.028));
+    let min_mesh = meshes.add(Cuboid::new(0.010, 0.245, 0.019));
+    let sec_mesh = meshes.add(Cuboid::new(0.008, 0.265, 0.009));
+    let hub_mesh = meshes.add(Cuboid::new(0.048, 0.036, 0.036));
+
+    for wing in [Wing::West, Wing::East] {
+        let inward = -wing.sign(); // points away from wall toward viewer
+        commands
+            .spawn((
+                Transform::default(),
+                Visibility::Hidden,
+                AnalogClockRig { wing },
+            ))
+            .with_children(|rig| {
+                rig.spawn((
+                    Mesh3d(hub_mesh.clone()),
+                    MeshMaterial3d(hub_mat.clone()),
+                    Transform::from_xyz(inward * 0.022, 0.0, 0.0),
+                ));
+                rig.spawn((
+                    Transform::from_xyz(inward * 0.006, 0.0, 0.0),
+                    Visibility::default(),
+                    ClockHourHand { wing },
+                ))
+                .with_children(|p| {
+                    p.spawn((
+                        Mesh3d(hour_mesh.clone()),
+                        MeshMaterial3d(hand_dark_mat.clone()),
+                        Transform::from_xyz(0.0, 0.068, 0.0),
+                    ));
+                });
+                rig.spawn((
+                    Transform::from_xyz(inward * 0.020, 0.0, 0.0),
+                    Visibility::default(),
+                    ClockMinuteHand { wing },
+                ))
+                .with_children(|p| {
+                    p.spawn((
+                        Mesh3d(min_mesh.clone()),
+                        MeshMaterial3d(hand_dark_mat.clone()),
+                        Transform::from_xyz(0.0, 0.102, 0.0),
+                    ));
+                });
+                rig.spawn((
+                    Transform::from_xyz(inward * 0.032, 0.0, 0.0),
+                    Visibility::default(),
+                    ClockSecondHand { wing },
+                ))
+                .with_children(|p| {
+                    p.spawn((
+                        Mesh3d(sec_mesh.clone()),
+                        MeshMaterial3d(hand_brass_mat.clone()),
+                        Transform::from_xyz(0.0, 0.095, 0.0),
+                    ));
+                });
+            });
+    }
+
     commands.insert_resource(AmbientLight {
         color: Color::srgb(1.0, 0.97, 0.91),
-        brightness: 950.0,
+        brightness: 1120.0,
     });
 
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(1.0, 0.97, 0.91),
-            illuminance: 4200.0,
+            illuminance: 3260.0,
             shadows_enabled: false,
             ..default()
         },
-        Transform::from_xyz(8.0, 40.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(10.0, 40.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
         SunLight,
     ));
+
+    // Opposing global fill light so West/East wings and walls stay evenly lit with zero point-light hotspots
+    commands.spawn((
+        DirectionalLight {
+            color: Color::srgb(0.98, 0.94, 0.86),
+            illuminance: 2140.0,
+            shadows_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(-10.0, 34.0, -14.0).looking_at(Vec3::ZERO, Vec3::Y),
+        FillSunLight,
+    ));
+
+    let book_cover_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(
+            UNIFORM_BOOK_COLOR[0],
+            UNIFORM_BOOK_COLOR[1],
+            UNIFORM_BOOK_COLOR[2],
+        ),
+        perceptual_roughness: 0.72,
+        metallic: 0.06,
+        ..default()
+    });
+    let book_pages_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.92, 0.87, 0.76),
+        perceptual_roughness: 0.88,
+        metallic: 0.0,
+        ..default()
+    });
+    let cover_mesh = meshes.add(Cuboid::new(0.22, 0.31, 0.044));
+    let pages_mesh = meshes.add(Cuboid::new(0.205, 0.295, 0.036));
+
+    // Pre-spawn strictly static pool of 8 tumbling falling-book entities
+    for slot in 0..MAX_FALLING_BOOKS {
+        commands
+            .spawn((
+                Transform::default(),
+                Visibility::Hidden,
+                FallingBookEntity { slot },
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Mesh3d(cover_mesh.clone()),
+                    MeshMaterial3d(book_cover_mat.clone()),
+                ));
+                b.spawn((
+                    Mesh3d(pages_mesh.clone()),
+                    MeshMaterial3d(book_pages_mat.clone()),
+                    Transform::from_xyz(0.012, 0.0, 0.0),
+                ));
+            });
+    }
 
     commands
         .spawn((
@@ -448,17 +805,39 @@ pub fn setup_world_scene(
             PlayerCamera,
         ))
         .with_children(|parent| {
+            // Soft night-only proximity light with large radius to prevent close-wall blowout
             parent.spawn((
                 PointLight {
-                    color: Color::srgb(1.0, 0.92, 0.78),
-                    intensity: 45_000.0,
-                    range: 24.0,
+                    color: Color::srgb(0.92, 0.88, 0.80),
+                    intensity: 0.0,
+                    range: 12.0,
+                    radius: 1.5,
                     shadows_enabled: false,
                     ..default()
                 },
                 Transform::from_xyz(0.0, 0.25, 0.0),
                 PlayerFillLight,
             ));
+
+            // First-person held volume rendered in the player's right hand when in_hand is Some
+            parent
+                .spawn((
+                    Transform::from_xyz(0.30, -0.25, -0.52)
+                        .with_rotation(Quat::from_euler(EulerRot::YXZ, -0.35, -0.22, 0.14)),
+                    Visibility::Hidden,
+                    HeldBookModel,
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Mesh3d(cover_mesh.clone()),
+                        MeshMaterial3d(book_cover_mat.clone()),
+                    ));
+                    b.spawn((
+                        Mesh3d(pages_mesh.clone()),
+                        MeshMaterial3d(book_pages_mat.clone()),
+                        Transform::from_xyz(0.012, 0.0, 0.0),
+                    ));
+                });
         });
 }
 
@@ -576,6 +955,7 @@ pub fn sync_cursor_grab_system(
 pub fn stream_chunks_system(
     mut commands: Commands,
     player: Res<PlayerState>,
+    session: Res<GameSession>,
     daily_examined: Res<DailyExaminedBooks>,
     mut chunk_mgr: ResMut<ChunkManager>,
     mats: Res<LibraryMaterials>,
@@ -616,10 +996,58 @@ pub fn stream_chunks_system(
         df <= CHUNK_RADIUS_Y + 1 && dg <= CHUNK_RADIUS_Z + 1
     });
 
+    let floor_dist_min = player.floor.dist_from_min();
+    let floor_dist_max = player.floor.dist_from_max();
+    let gal_dist_min = player.gallery.dist_from_min();
+    let gal_dist_max = player.gallery.dist_from_max();
+
     // 2. Queue missing chunks or LOD transitions off-thread on AsyncComputeTaskPool
-    let mut desired: Vec<(i64, u64, u64, u8, ChunkLod)> = Vec::new();
+    let mut desired: Vec<(i64, u64, u64, u8, ChunkLod, ChunkBounds)> = Vec::new();
     for df in -CHUNK_RADIUS_Y..=CHUNK_RADIUS_Y {
+        let rel_f_start = df * CHUNK_FLOORS - in_chunk_f;
+        let rel_f_end = rel_f_start + CHUNK_FLOORS - 1;
+        if rel_f_start < 0 {
+            if let Some(d) = floor_dist_min {
+                if rel_f_start.unsigned_abs() > d {
+                    continue;
+                }
+            }
+        }
+        if rel_f_end > 0 {
+            if let Some(d) = floor_dist_max {
+                if (rel_f_end as u64) > d {
+                    continue;
+                }
+            }
+        }
+        let has_bottom = floor_dist_min.is_some_and(|d| {
+            rel_f_start <= 0 && rel_f_start.unsigned_abs() == d
+        });
+        let has_top = floor_dist_max.is_some_and(|d| rel_f_end >= 0 && (rel_f_end as u64) == d);
+
         for dg in -CHUNK_RADIUS_Z..=CHUNK_RADIUS_Z {
+            let rel_g_start = dg * CHUNK_GALLERIES - in_chunk_g;
+            let rel_g_end = rel_g_start + CHUNK_GALLERIES - 1;
+            if rel_g_start < 0 {
+                if let Some(d) = gal_dist_min {
+                    if rel_g_start.unsigned_abs() > d {
+                        continue;
+                    }
+                }
+            }
+            if rel_g_end > 0 {
+                if let Some(d) = gal_dist_max {
+                    if (rel_g_end as u64) > d {
+                        continue;
+                    }
+                }
+            }
+            let has_north_end = gal_dist_min.is_some_and(|d| {
+                rel_g_start <= 0 && rel_g_start.unsigned_abs() == d
+            });
+            let has_south_end =
+                gal_dist_max.is_some_and(|d| rel_g_end >= 0 && (rel_g_end as u64) == d);
+
             let cf = center_cf.wrapping_add(df as u64);
             let cg = center_cg.wrapping_add(dg as u64);
             let lod = if (df == 0 && dg.abs() <= 1) || (df.abs() == 1 && dg == 0) {
@@ -639,16 +1067,22 @@ pub fn stream_chunks_system(
                 let dist_score = df * df * 2 + dg * dg;
                 let gal_mod5 =
                     ((center_chunk_gal_mod5 as i64 + dg * CHUNK_GALLERIES).rem_euclid(5)) as u8;
-                desired.push((dist_score, cf, cg, gal_mod5, lod));
+                let bounds = ChunkBounds {
+                    has_bottom,
+                    has_top,
+                    has_north_end,
+                    has_south_end,
+                };
+                desired.push((dist_score, cf, cg, gal_mod5, lod, bounds));
             }
         }
     }
 
-    desired.sort_by_key(|(dist, _, _, _, _)| *dist);
+    desired.sort_by_key(|(dist, _, _, _, _, _)| *dist);
     let pool = AsyncComputeTaskPool::get();
     let max_in_flight = 24usize;
 
-    for (_, cf, cg, gal_mod5, lod) in desired {
+    for (_, cf, cg, gal_mod5, lod, bounds) in desired {
         if chunk_mgr.pending.len() >= max_in_flight {
             break;
         }
@@ -656,13 +1090,21 @@ pub fn stream_chunks_system(
         chunk_mgr.dirty.remove(&key);
 
         let local_examined = if lod == ChunkLod::Lod0 {
-            daily_examined.snapshot_for_chunk(cf, cg)
+            daily_examined.snapshot_for_chunk(
+                cf,
+                cg,
+                &player.floor,
+                &player.gallery,
+                &session.save.in_hand,
+                &session.save.satchel,
+            )
         } else {
             Vec::new()
         };
 
-        let task =
-            pool.spawn(async move { build_chunk_data(cf, cg, gal_mod5, lod, &local_examined) });
+        let task = pool.spawn(async move {
+            build_chunk_data(cf, cg, gal_mod5, lod, bounds, &local_examined)
+        });
         chunk_mgr.pending.insert(key, (lod, task));
     }
 
@@ -737,7 +1179,7 @@ pub fn stream_chunks_system(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn day_night_and_time_system(
     time: Res<Time>,
     mode: Res<State<GameMode>>,
@@ -750,9 +1192,10 @@ pub fn day_night_and_time_system(
     mut ambient: ResMut<AmbientLight>,
     mats: Res<LibraryMaterials>,
     mut std_mats: ResMut<Assets<StandardMaterial>>,
-    mut sun_q: Query<&mut DirectionalLight, With<SunLight>>,
+    mut sun_q: Query<&mut DirectionalLight, (With<SunLight>, Without<FillSunLight>)>,
+    mut fill_sun_q: Query<&mut DirectionalLight, (With<FillSunLight>, Without<SunLight>)>,
     mut fill_q: Query<&mut PointLight, With<PlayerFillLight>>,
-    mut fog_q: Query<&mut DistanceFog, With<PlayerCamera>>,
+    mut cam_q: Query<(&mut DistanceFog, &mut Transform), With<PlayerCamera>>,
 ) {
     let dt = time.delta_secs().min(0.1);
 
@@ -792,27 +1235,18 @@ pub fn day_night_and_time_system(
                     match act {
                         FadeAction::BedSleep => {
                             let prev = session.save.time_of_day_seconds;
-                            let (new_t, woke_morning) = compute_bed_wake_time(prev);
-                            let crossed_midnight = woke_morning || new_t < prev;
+                            let (new_t, _) = compute_bed_wake_time(prev);
                             session.save.time_of_day_seconds = new_t;
-                            if crossed_midnight {
-                                if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
-                                    chunk_mgr.mark_all_lod0_dirty();
-                                }
-                                player.day_rel_floor = 0;
-                                player.day_rel_gallery = 0;
+                            if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
+                                chunk_mgr.mark_all_lod0_dirty();
                             }
+                            player.day_rel_floor = 0;
+                            player.day_rel_gallery = 0;
                             sync_player_to_save(&player, &mut session.save);
                             save_to_disk_async(session.save.clone());
-                            let msg = if woke_morning {
-                                format!("The lights click back on · {}", format_clock(new_t))
-                            } else {
-                                format!("Woke · {}", format_clock(new_t))
-                            };
-                            session.toast_message = Some((msg, 3.4));
                             fade_action.hold_timer = 0.28;
                         }
-                        FadeAction::FatalFallRespawn { wing } => {
+                        FadeAction::FatalFallRespawn => {
                             session.save.time_of_day_seconds = next_morning_time();
                             if daily_examined.reset_daily_at(&player.floor, &player.gallery) {
                                 chunk_mgr.mark_all_lod0_dirty();
@@ -820,15 +1254,21 @@ pub fn day_night_and_time_system(
                             player.day_rel_floor = 0;
                             player.day_rel_gallery = 0;
                             player.pitch = 0.0;
+                            if let Ok((_, mut cam_tf)) = cam_q.get_single_mut() {
+                                cam_tf.translation = Vec3::new(
+                                    player.local_x,
+                                    player.local_y + EYE_HEIGHT,
+                                    player.local_z,
+                                );
+                                cam_tf.rotation = Quat::from_euler(
+                                    EulerRot::YXZ,
+                                    player.yaw,
+                                    player.pitch,
+                                    0.0,
+                                );
+                            }
                             sync_player_to_save(&player, &mut session.save);
                             save_to_disk_async(session.save.clone());
-                            session.toast_message = Some((
-                                format!(
-                                    "You fell to your death. Woke whole the next morning · {} Wing",
-                                    wing.name()
-                                ),
-                                4.0,
-                            ));
                             fade_action.hold_timer = 0.55;
                         }
                     }
@@ -865,7 +1305,7 @@ pub fn day_night_and_time_system(
     let bg_color = Color::srgb(bg_r, bg_g, bg_b);
     clear_color.0 = bg_color;
 
-    if let Ok(mut fog) = fog_q.get_single_mut() {
+    if let Ok((mut fog, _)) = cam_q.get_single_mut() {
         fog.color = bg_color;
         let density = if *mode.get() == GameMode::Ascension {
             0.0025
@@ -876,17 +1316,169 @@ pub fn day_night_and_time_system(
     }
 
     ambient.color = Color::srgb(0.14 + d * 0.86, 0.17 + d * 0.80, 0.24 + d * 0.67);
-    ambient.brightness = 55.0 + d * 940.0;
+    ambient.brightness = 70.0 + d * 1050.0;
 
     if let Ok(mut sun) = sun_q.get_single_mut() {
-        sun.illuminance = 80.0 + d * 4200.0;
+        sun.illuminance = 60.0 + d * 3200.0;
+    }
+    if let Ok(mut fill_sun) = fill_sun_q.get_single_mut() {
+        fill_sun.illuminance = 40.0 + d * 2100.0;
     }
     if let Ok(mut fill) = fill_q.get_single_mut() {
-        fill.intensity = 14_000.0 + d * 36_000.0;
+        // Strictly off during daytime so walking up to walls never blows out brightness
+        fill.intensity = (1.0 - d) * 2_200.0;
     }
     if let Some(bulb_mat) = std_mats.get_mut(&mats.overhead_bulbs) {
         bulb_mat.base_color = Color::srgb(0.16 + d * 0.84, 0.14 + d * 0.84, 0.12 + d * 0.80);
         bulb_mat.emissive = LinearRgba::rgb(d * 2.6, d * 2.45, d * 2.15);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn update_analog_clocks_system(
+    player: Res<PlayerState>,
+    session: Res<GameSession>,
+    mut rig_q: Query<(&AnalogClockRig, &mut Transform, &mut Visibility)>,
+    mut hour_q: Query<
+        (&ClockHourHand, &mut Transform),
+        (Without<AnalogClockRig>, Without<ClockMinuteHand>, Without<ClockSecondHand>),
+    >,
+    mut min_q: Query<
+        (&ClockMinuteHand, &mut Transform),
+        (Without<AnalogClockRig>, Without<ClockHourHand>, Without<ClockSecondHand>),
+    >,
+    mut sec_q: Query<
+        (&ClockSecondHand, &mut Transform),
+        (Without<AnalogClockRig>, Without<ClockHourHand>, Without<ClockMinuteHand>),
+    >,
+) {
+    // Find nearest valid Kiosk gallery within +/-4 galleries on the player's current floor
+    let mut nearest_dg: Option<i64> = None;
+    let mut best_abs = i64::MAX;
+    for dg in -4i64..=4i64 {
+        if !player.gallery.is_valid_offset(dg) {
+            continue;
+        }
+        if ((player.gallery.mod5() as i64 + dg).rem_euclid(5)) == 0 && dg.abs() < best_abs {
+            best_abs = dg.abs();
+            nearest_dg = Some(dg);
+        }
+    }
+
+    for (rig, mut tf, mut vis) in rig_q.iter_mut() {
+        if let Some(dg) = nearest_dg {
+            let ws = rig.wing.sign();
+            tf.translation = Vec3::new(ws * 21.178, 2.42, dg as f32 * GALLERY_LENGTH - 0.35);
+            *vis = Visibility::Visible;
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+
+    let sec = session.save.time_of_day_seconds.rem_euclid(SECONDS_PER_DAY);
+    let hour_rad = ((sec / 3600.0) % 12.0) / 12.0 * TAU;
+    let min_rad = ((sec % 3600.0) / 60.0) / 60.0 * TAU;
+    let sec_rad = (sec % 60.0) / 60.0 * TAU;
+
+    for (h, mut tf) in hour_q.iter_mut() {
+        tf.rotation = Quat::from_rotation_x(h.wing.sign() * hour_rad);
+    }
+    for (m, mut tf) in min_q.iter_mut() {
+        tf.rotation = Quat::from_rotation_x(m.wing.sign() * min_rad);
+    }
+    for (s, mut tf) in sec_q.iter_mut() {
+        tf.rotation = Quat::from_rotation_x(s.wing.sign() * sec_rad);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn update_held_and_falling_books_system(
+    time: Res<Time>,
+    mode: Res<State<GameMode>>,
+    player: Res<PlayerState>,
+    session: Res<GameSession>,
+    mut pool: ResMut<FallingBookPool>,
+    mut held_q: Query<&mut Visibility, (With<HeldBookModel>, Without<FallingBookEntity>)>,
+    mut falling_q: Query<(&FallingBookEntity, &mut Transform, &mut Visibility), Without<HeldBookModel>>,
+) {
+    let playing = *mode.get() == GameMode::Playing;
+
+    if let Ok(mut vis) = held_q.get_single_mut() {
+        *vis = if playing && session.save.in_hand.is_some() {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+
+    let cur_f = player.floor.low64();
+    let cur_g = player.gallery.low64();
+    if pool.initialized_origin {
+        let df = cur_f.wrapping_sub(pool.last_floor_low64) as i64;
+        let dg = cur_g.wrapping_sub(pool.last_gallery_low64) as i64;
+        if df != 0 || dg != 0 {
+            let shift = Vec3::new(
+                0.0,
+                -(df as f32) * FLOOR_HEIGHT,
+                -(dg as f32) * GALLERY_LENGTH,
+            );
+            for slot in &mut pool.slots {
+                if slot.active {
+                    slot.pos += shift;
+                }
+            }
+        }
+    }
+    pool.last_floor_low64 = cur_f;
+    pool.last_gallery_low64 = cur_g;
+    pool.initialized_origin = true;
+
+    let dt = if playing {
+        time.delta_secs().min(0.05)
+    } else {
+        0.0
+    };
+    let bottom_y = player
+        .floor
+        .dist_from_min()
+        .map(|d| -(d as f32) * FLOOR_HEIGHT + 0.03);
+
+    for slot in &mut pool.slots {
+        if !slot.active {
+            continue;
+        }
+        if dt > 0.0 {
+            slot.age += dt;
+            slot.vel.y = (slot.vel.y - WALK_GRAVITY * dt).max(-36.0);
+            slot.vel.x *= (-0.35 * dt).exp();
+            slot.vel.z *= (-0.35 * dt).exp();
+            slot.pos += slot.vel * dt;
+            let dq = Quat::from_scaled_axis(slot.ang_vel * dt);
+            slot.rot = (dq * slot.rot).normalize();
+
+            if let Some(floor_y) = bottom_y {
+                if slot.pos.y <= floor_y {
+                    slot.pos.y = floor_y;
+                    slot.vel = Vec3::ZERO;
+                    slot.ang_vel = Vec3::ZERO;
+                }
+            }
+
+            if slot.age > 24.0 || slot.pos.y < -220.0 || slot.pos.y > 220.0 {
+                slot.active = false;
+            }
+        }
+    }
+
+    for (fb, mut tf, mut vis) in falling_q.iter_mut() {
+        let state = pool.slots[fb.slot];
+        if state.active && playing {
+            tf.translation = state.pos;
+            tf.rotation = state.rot;
+            *vis = Visibility::Visible;
+        } else {
+            *vis = Visibility::Hidden;
+        }
     }
 }
 
@@ -896,6 +1488,7 @@ pub fn player_movement_system(
     time: Res<Time>,
     mode: Res<State<GameMode>>,
     keys: Res<ButtonInput<KeyCode>>,
+    settings: Res<UserSettings>,
     mut mouse_motion: EventReader<MouseMotion>,
     mut player: ResMut<PlayerState>,
     mut session: ResMut<GameSession>,
@@ -951,6 +1544,7 @@ pub fn player_movement_system(
             &mut commands,
             dt,
             &keys,
+            &settings,
             &mut player,
             &mut session,
             &mut fade_action,
@@ -960,38 +1554,36 @@ pub fn player_movement_system(
         return;
     }
 
-    if player.can_vault_railing
-        && (keys.just_pressed(KeyCode::KeyF) || keys.just_pressed(KeyCode::Space))
-    {
-        player.is_falling = true;
-        player.fall_velocity = 2.0;
-        player.fall_elapsed = 0.0;
-        player.fall_distance_meters = 0.0;
-        player.fall_floor_remainder = 0.0;
-        let inward = if player.local_x < 0.0 { 1.0 } else { -1.0 };
-        player.local_x = (if player.local_x < 0.0 { -1.0 } else { 1.0 }) * (CHASM_HALF_WIDTH - 0.8);
-        player.air_vel_x = inward * 5.2;
-        player.air_vel_z = -player.yaw.cos() * 2.0;
-        return;
+    // Normal first-person jump anywhere in the Library (clears the 1.05m chasm railing naturally!)
+    if player.is_grounded && keys.just_pressed(settings.keys.jump) {
+        player.vel_y = JUMP_VELOCITY;
+        player.is_grounded = false;
+    }
+
+    if !player.is_grounded {
+        player.vel_y -= WALK_GRAVITY * dt;
+        player.local_y += player.vel_y * dt;
     }
 
     let mut forward = 0.0f32;
     let mut right = 0.0f32;
-    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+    if keys.pressed(settings.keys.move_forward) || keys.pressed(KeyCode::ArrowUp) {
         forward += 1.0;
     }
-    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+    if keys.pressed(settings.keys.move_backward) || keys.pressed(KeyCode::ArrowDown) {
         forward -= 1.0;
     }
-    if keys.pressed(KeyCode::KeyD) {
+    if keys.pressed(settings.keys.move_right) {
         right += 1.0;
     }
-    if keys.pressed(KeyCode::KeyA) {
+    if keys.pressed(settings.keys.move_left) {
         right -= 1.0;
     }
 
-    let mut moved = false;
-    let sprint = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let sprint = keys.pressed(settings.keys.sprint_dive)
+        || (settings.keys.sprint_dive == KeyCode::ShiftLeft && keys.pressed(KeyCode::ShiftRight));
+    let mut vx = 0.0f32;
+    let mut vz = 0.0f32;
 
     if forward != 0.0 || right != 0.0 {
         let len = (forward * forward + right * right).sqrt();
@@ -1000,74 +1592,164 @@ pub fn player_movement_system(
         let speed = if sprint { 6.3 } else { 3.8 };
         let sin_y = player.yaw.sin();
         let cos_y = player.yaw.cos();
-        let dx = (-sin_y * forward + cos_y * right) * speed * dt;
-        let dz = (-cos_y * forward - sin_y * right) * speed * dt;
+        vx = (-sin_y * forward + cos_y * right) * speed;
+        vz = (-cos_y * forward - sin_y * right) * speed;
+    }
 
-        let mut next_x = player.local_x;
-        let mut next_z = player.local_z;
-        let mut next_y = player.local_y;
+    let dx = vx * dt;
+    let dz = vz * dt;
+    let airborne = !player.is_grounded;
+    let above_railing = !player.floor.is_min() && player.local_y >= RAILING_TOP_Y - 0.14;
 
-        if let Some(h) =
-            sample_walkable_height(&player, player.local_x + dx, player.local_z + dz, player.local_y)
+    let try_pos = |tx: f32, tz: f32| -> Option<Option<f32>> {
+        if let Some(h) = sample_walkable_height(&player, tx, tz, player.local_y, airborne) {
+            return Some(Some(h));
+        }
+        // When standing on or jumping above the railing, allow stepping smoothly out into the chasm
+        if above_railing
+            && tx.abs() < RAILING_OUTER_X
+            && is_z_inside_end_walls(&player, tz)
         {
+            return Some(None);
+        }
+        None
+    };
+
+    let mut next_x = player.local_x;
+    let mut next_z = player.local_z;
+    let ground_opt = if dx != 0.0 || dz != 0.0 {
+        if let Some(g) = try_pos(player.local_x + dx, player.local_z + dz) {
             next_x = player.local_x + dx;
             next_z = player.local_z + dz;
-            next_y = h;
-        } else if let Some(h) =
-            sample_walkable_height(&player, player.local_x + dx, player.local_z, player.local_y)
-        {
+            g
+        } else if let Some(g) = try_pos(player.local_x + dx, player.local_z) {
             next_x = player.local_x + dx;
-            next_y = h;
-        } else if let Some(h) =
-            sample_walkable_height(&player, player.local_x, player.local_z + dz, player.local_y)
-        {
+            g
+        } else if let Some(g) = try_pos(player.local_x, player.local_z + dz) {
             next_z = player.local_z + dz;
-            next_y = h;
+            g
+        } else {
+            sample_walkable_height(
+                &player,
+                player.local_x,
+                player.local_z,
+                player.local_y,
+                airborne,
+            )
         }
+    } else {
+        sample_walkable_height(
+            &player,
+            player.local_x,
+            player.local_z,
+            player.local_y,
+            airborne,
+        )
+    };
 
-        moved = (next_x - player.local_x).hypot(next_z - player.local_z) > 0.0004;
-        player.local_x = next_x;
-        player.local_z = next_z;
-        player.local_y = next_y;
+    let moved = (next_x - player.local_x).hypot(next_z - player.local_z) > 0.0004;
+    player.local_x = next_x;
+    player.local_z = next_z;
 
-        while player.local_y >= FLOOR_HEIGHT {
-            player.local_y -= FLOOR_HEIGHT;
-            player.step_floor(1);
-        }
-        while player.local_y < 0.0 {
-            player.local_y += FLOOR_HEIGHT;
-            player.step_floor(-1);
-        }
+    // Seamless transition into chasm freefall when stepping or jumping past the railing
+    if !player.floor.is_min() && player.local_x.abs() < RAILING_INNER_X {
+        player.is_falling = true;
+        player.is_grounded = false;
+        player.fall_elapsed = 0.0;
+        player.fall_distance_meters = 0.0;
+        player.fall_velocity = (-player.vel_y).max(0.0);
+        player.air_vel_x = vx;
+        player.air_vel_z = vz;
+        cam_tf.translation = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT, player.local_z);
+        cam_tf.rotation = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
+        return;
+    }
 
-        while player.local_z > GALLERY_LENGTH * 0.5 {
-            player.local_z -= GALLERY_LENGTH;
-            player.step_gallery(1);
-        }
-        while player.local_z < -GALLERY_LENGTH * 0.5 {
-            player.local_z += GALLERY_LENGTH;
-            player.step_gallery(-1);
-        }
-
-        if moved {
-            player.walk_bob_phase =
-                (player.walk_bob_phase + dt * if sprint { 12.5 } else { 8.5 }).rem_euclid(TAU);
-            let half = player.walk_bob_phase >= PI;
-            if half != player.footstep_half {
-                player.footstep_half = half;
-                audio.play(&mut commands, &audio.footstep);
+    if let Some(ground_y) = ground_opt {
+        if player.is_grounded {
+            if ground_y < player.local_y - 0.45 {
+                // Stepped off a raised surface (e.g. off the 1.09m railing onto the balcony floor)
+                player.is_grounded = false;
+            } else {
+                player.local_y = ground_y;
+                player.vel_y = 0.0;
             }
+        } else if player.local_y <= ground_y && player.vel_y <= 0.0 {
+            player.local_y = ground_y;
+            player.vel_y = 0.0;
+            player.is_grounded = true;
+            audio.play(&mut commands, &audio.footstep);
+        }
+    } else if !player.floor.is_min() {
+        // No ground directly underneath - fall naturally without snapping position
+        player.is_falling = true;
+        player.is_grounded = false;
+        player.fall_elapsed = 0.0;
+        player.fall_distance_meters = 0.0;
+        player.fall_velocity = (-player.vel_y).max(0.0);
+        player.air_vel_x = vx;
+        player.air_vel_z = vz;
+        cam_tf.translation = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT, player.local_z);
+        cam_tf.rotation = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
+        return;
+    }
+
+    if player.floor.is_min() {
+        player.wing = if player.local_x < 0.0 {
+            Wing::West
+        } else {
+            Wing::East
+        };
+    }
+
+    while player.local_y >= FLOOR_HEIGHT {
+        if player.floor.is_max() {
+            player.local_y = (FLOOR_HEIGHT - 0.5).min(player.local_y);
+            player.vel_y = player.vel_y.min(0.0);
+            break;
+        }
+        player.local_y -= FLOOR_HEIGHT;
+        player.step_floor(1);
+    }
+    while player.local_y < 0.0 {
+        if player.floor.is_min() {
+            player.local_y = 0.0;
+            player.vel_y = 0.0;
+            player.is_grounded = true;
+            break;
+        }
+        player.local_y += FLOOR_HEIGHT;
+        player.step_floor(-1);
+    }
+
+    while player.local_z > GALLERY_LENGTH * 0.5 {
+        if player.gallery.is_max() {
+            player.local_z = GALLERY_LENGTH * 0.5 - 0.58;
+            break;
+        }
+        player.local_z -= GALLERY_LENGTH;
+        player.step_gallery(1);
+    }
+    while player.local_z < -GALLERY_LENGTH * 0.5 {
+        if player.gallery.is_min() {
+            player.local_z = -GALLERY_LENGTH * 0.5 + 0.58;
+            break;
+        }
+        player.local_z += GALLERY_LENGTH;
+        player.step_gallery(-1);
+    }
+
+    if moved && player.is_grounded {
+        player.walk_bob_phase =
+            (player.walk_bob_phase + dt * if sprint { 12.5 } else { 8.5 }).rem_euclid(TAU);
+        let half = player.walk_bob_phase >= PI;
+        if half != player.footstep_half {
+            player.footstep_half = half;
+            audio.play(&mut commands, &audio.footstep);
         }
     }
 
-    player.can_vault_railing = player.local_y.abs() < 0.3
-        && (player.local_x.abs() - CHASM_HALF_WIDTH).abs() < 1.35;
-
-    let bob = if moved {
-        player.walk_bob_phase.sin() * 0.042
-    } else {
-        0.0
-    };
-    cam_tf.translation = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT + bob, player.local_z);
+    cam_tf.translation = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT, player.local_z);
     cam_tf.rotation = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
 }
 
@@ -1076,6 +1758,7 @@ fn update_falling(
     commands: &mut Commands,
     dt: f32,
     keys: &ButtonInput<KeyCode>,
+    settings: &UserSettings,
     player: &mut PlayerState,
     session: &mut GameSession,
     fade_action: &mut PendingFadeAction,
@@ -1086,16 +1769,16 @@ fn update_falling(
 
     let mut forward = 0.0f32;
     let mut right = 0.0f32;
-    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+    if keys.pressed(settings.keys.move_forward) || keys.pressed(KeyCode::ArrowUp) {
         forward += 1.0;
     }
-    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+    if keys.pressed(settings.keys.move_backward) || keys.pressed(KeyCode::ArrowDown) {
         forward -= 1.0;
     }
-    if keys.pressed(KeyCode::KeyD) {
+    if keys.pressed(settings.keys.move_right) {
         right += 1.0;
     }
-    if keys.pressed(KeyCode::KeyA) {
+    if keys.pressed(settings.keys.move_left) {
         right -= 1.0;
     }
 
@@ -1119,68 +1802,145 @@ fn update_falling(
         player.air_vel_z *= s;
     }
 
-    player.local_x += player.air_vel_x * dt;
+    let prev_x = player.local_x;
+    let mut next_x = prev_x + player.air_vel_x * dt;
+    let max_x = WALL_OFFSET - 0.85;
+    if next_x.abs() > max_x {
+        next_x = next_x.signum() * max_x;
+        player.air_vel_x = 0.0;
+    }
+
+    // Physical horizontal collisions with the iron railing bars (y < 1.0) and slab ceiling edge
+    if !player.floor.is_min()
+        && prev_x.abs() < RAILING_INNER_X
+        && next_x.abs() >= RAILING_INNER_X
+    {
+        let blocked_by_rail = player.local_y < RAILING_TOP_Y - 0.12;
+        let blocked_by_slab_edge =
+            !player.floor.is_max() && (player.local_y + EYE_HEIGHT) > CLEAR_HEIGHT - 0.06;
+        if blocked_by_rail || blocked_by_slab_edge {
+            next_x = next_x.signum() * (RAILING_INNER_X - 0.01);
+            player.air_vel_x = 0.0;
+        }
+    }
+
+    player.local_x = next_x;
     player.local_z += player.air_vel_z * dt;
 
     while player.local_z > GALLERY_LENGTH * 0.5 {
+        if player.gallery.is_max() {
+            player.local_z = GALLERY_LENGTH * 0.5 - 0.58;
+            player.air_vel_z = player.air_vel_z.min(0.0);
+            break;
+        }
         player.local_z -= GALLERY_LENGTH;
         player.step_gallery(1);
     }
     while player.local_z < -GALLERY_LENGTH * 0.5 {
+        if player.gallery.is_min() {
+            player.local_z = -GALLERY_LENGTH * 0.5 + 0.58;
+            player.air_vel_z = player.air_vel_z.max(0.0);
+            break;
+        }
         player.local_z += GALLERY_LENGTH;
         player.step_gallery(-1);
     }
+    if player.gallery.is_min() && player.local_z < -GALLERY_LENGTH * 0.5 + 0.58 {
+        player.local_z = -GALLERY_LENGTH * 0.5 + 0.58;
+        player.air_vel_z = player.air_vel_z.max(0.0);
+    }
+    if player.gallery.is_max() && player.local_z > GALLERY_LENGTH * 0.5 - 0.58 {
+        player.local_z = GALLERY_LENGTH * 0.5 - 0.58;
+        player.air_vel_z = player.air_vel_z.min(0.0);
+    }
 
-    let diving = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let diving = keys.pressed(settings.keys.sprint_dive)
+        || (settings.keys.sprint_dive == KeyCode::ShiftLeft && keys.pressed(KeyCode::ShiftRight));
     if diving {
         let accel = 28.0 + player.fall_elapsed * player.fall_elapsed * 24.0;
-        player.fall_velocity = (player.fall_velocity + accel * dt).min(85_000.0);
+        player.vel_y = (player.vel_y - accel * dt).max(-85_000.0);
     } else {
-        let glide_terminal = 28.0;
-        if player.fall_velocity < glide_terminal {
-            player.fall_velocity = (player.fall_velocity + 11.5 * dt).min(glide_terminal);
+        let glide_terminal = -28.0;
+        if player.vel_y > glide_terminal {
+            player.vel_y = (player.vel_y - WALK_GRAVITY * dt).max(glide_terminal);
         } else {
-            player.fall_velocity = (player.fall_velocity * (-2.4 * dt).exp()).max(glide_terminal);
+            player.vel_y = (player.vel_y * (-2.4 * dt).exp()).min(glide_terminal);
         }
     }
 
-    let meters = player.fall_velocity * dt;
-    player.fall_distance_meters = (player.fall_distance_meters + meters).min(100.0);
-    player.fall_floor_remainder += meters / FLOOR_HEIGHT;
-
-    let whole_floors = player.fall_floor_remainder.floor() as i64;
-    if whole_floors > 0 {
-        player.fall_floor_remainder -= whole_floors as f32;
-        player.step_floor(-whole_floors);
+    player.fall_velocity = (-player.vel_y).max(0.0);
+    let dy = player.vel_y * dt;
+    if dy < 0.0 {
+        player.fall_distance_meters = (player.fall_distance_meters + (-dy)).min(100.0);
     }
 
-    let mut landed_wing: Option<Wing> = None;
-    if (keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::KeyE))
-        && player.fall_elapsed > 0.2
+    let prev_y = player.local_y;
+    let next_y = prev_y + dy;
+    let abs_x = player.local_x.abs();
+
+    // Prevent head clipping through balcony ceiling when gliding inside a balcony
+    if abs_x >= CHASM_HALF_WIDTH && player.vel_y > 0.0 && next_y + EYE_HEIGHT > CLEAR_HEIGHT - 0.06
     {
-        landed_wing = player.grabbable_edge();
+        player.vel_y = 0.0;
     }
-    if landed_wing.is_none() && player.fall_elapsed > 0.35 {
-        if player.local_x <= -(CHASM_HALF_WIDTH + 0.05) {
-            landed_wing = Some(Wing::West);
-        } else if player.local_x >= CHASM_HALF_WIDTH + 0.05 {
-            landed_wing = Some(Wing::East);
+
+    let mut landed_y: Option<f32> = None;
+
+    // 1. Land directly on top of the iron railing at exact (local_x, RAILING_TOP_Y)
+    if dy < 0.0
+        && !player.floor.is_min()
+        && (RAILING_INNER_X..=RAILING_OUTER_X).contains(&abs_x)
+        && prev_y >= RAILING_TOP_Y - 0.06
+        && next_y <= RAILING_TOP_Y
+    {
+        landed_y = Some(RAILING_TOP_Y);
+    }
+
+    // 2. Land naturally on the balcony floor at exact (local_x, 0.0) with ZERO position snapping
+    if landed_y.is_none() && dy < 0.0 && abs_x > RAILING_OUTER_X && next_y <= 0.0 {
+        landed_y = Some(0.0);
+    }
+
+    // 3. Still falling in the open chasm: advance floors or impact the solid bottom floor (floor 0)
+    if landed_y.is_none() {
+        player.local_y = next_y;
+        if player.local_y < 0.0 {
+            let floors_dropped = ((-player.local_y) / FLOOR_HEIGHT).floor() as i64 + 1;
+            if let Some(dist_bottom) = player.floor.dist_from_min() {
+                if (floors_dropped as u64) > dist_bottom {
+                    player.step_floor(-(dist_bottom as i64));
+                    landed_y = Some(0.0);
+                } else {
+                    player.local_y += floors_dropped as f32 * FLOOR_HEIGHT;
+                    player.step_floor(-floors_dropped);
+                }
+            } else {
+                player.local_y += floors_dropped as f32 * FLOOR_HEIGHT;
+                player.step_floor(-floors_dropped);
+            }
+        } else if player.floor.is_min() && player.local_y <= 0.0 && player.vel_y <= 0.0 {
+            landed_y = Some(0.0);
         }
     }
 
-    if let Some(target_wing) = landed_wing {
+    if let Some(exact_y) = landed_y {
         let fatal = player.is_fall_fatal();
+        let target_wing = if player.local_x < 0.0 {
+            Wing::West
+        } else {
+            Wing::East
+        };
 
         player.is_falling = false;
+        player.is_grounded = true;
+        player.vel_y = 0.0;
         player.fall_velocity = 0.0;
         player.air_vel_x = 0.0;
         player.air_vel_z = 0.0;
         player.fall_elapsed = 0.0;
         player.fall_distance_meters = 0.0;
-        player.fall_floor_remainder = 0.0;
-        player.local_y = 0.0;
+        player.local_y = exact_y;
         player.wing = target_wing;
-        player.local_x = target_wing.sign() * (CHASM_HALF_WIDTH + 0.9);
 
         sync_player_to_save(player, &mut session.save);
 
@@ -1188,53 +1948,100 @@ fn update_falling(
             audio.play(commands, &audio.impact);
             session.fade_is_death = true;
             session.fade_phase = FadePhase::FadingOut;
-            fade_action.action = Some(FadeAction::FatalFallRespawn { wing: target_wing });
+            fade_action.action = Some(FadeAction::FatalFallRespawn);
         } else {
             audio.play(commands, &audio.footstep);
             save_to_disk_async(session.save.clone());
         }
 
-        cam_tf.translation = Vec3::new(player.local_x, EYE_HEIGHT, player.local_z);
+        cam_tf.translation = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT, player.local_z);
         cam_tf.rotation = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
         return;
     }
 
-    let visual_y = (1.0 - player.fall_floor_remainder) * FLOOR_HEIGHT;
-    cam_tf.translation = Vec3::new(player.local_x, visual_y - FLOOR_HEIGHT * 0.5, player.local_z);
+    cam_tf.translation = Vec3::new(player.local_x, player.local_y + EYE_HEIGHT, player.local_z);
     cam_tf.rotation = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
 }
 
-fn sample_walkable_height(player: &PlayerState, x: f32, z: f32, current_y: f32) -> Option<f32> {
-    if player.wing == Wing::West && x > -(CHASM_HALF_WIDTH + 0.45) {
-        return None;
+fn is_z_inside_end_walls(player: &PlayerState, z: f32) -> bool {
+    if player.gallery.is_min() && z < -GALLERY_LENGTH * 0.5 + 0.58 {
+        return false;
     }
-    if player.wing == Wing::East && x < CHASM_HALF_WIDTH + 0.45 {
+    if player.gallery.is_max() && z > GALLERY_LENGTH * 0.5 - 0.58 {
+        return false;
+    }
+    let gal_shift = (z / GALLERY_LENGTH).round() as i64;
+    player.gallery.is_valid_offset(gal_shift)
+}
+
+fn sample_walkable_height(
+    player: &PlayerState,
+    x: f32,
+    z: f32,
+    current_y: f32,
+    airborne: bool,
+) -> Option<f32> {
+    let at_bottom = player.floor.is_min();
+    let at_top = player.floor.is_max();
+
+    if !is_z_inside_end_walls(player, z) {
         return None;
     }
 
     let abs_x = x.abs();
+
+    // Allow standing and walking directly on top of the iron chasm railing on floors > 0!
+    if !at_bottom {
+        let on_my_side = match player.wing {
+            Wing::West => x <= -RAILING_INNER_X,
+            Wing::East => x >= RAILING_INNER_X,
+        };
+        if !on_my_side {
+            return None;
+        }
+        if abs_x <= RAILING_OUTER_X {
+            return if current_y >= RAILING_TOP_Y - 0.14 {
+                Some(RAILING_TOP_Y)
+            } else {
+                None
+            };
+        }
+    }
+
     let gal_shift = (z / GALLERY_LENGTH).round() as i64;
     let z_rel = z - gal_shift as f32 * GALLERY_LENGTH;
     let kiosk = ((player.gallery.mod5() as i64 + gal_shift).rem_euclid(5)) == 0;
 
     let flat_level = || -> Option<f32> {
-        if current_y.abs() <= 0.75 {
+        if airborne {
+            if !at_top && current_y >= FLOOR_HEIGHT - 0.75 {
+                Some(FLOOR_HEIGHT)
+            } else {
+                Some(0.0)
+            }
+        } else if current_y >= -0.35 && current_y <= RAILING_TOP_Y + 0.45 {
             Some(0.0)
-        } else if (current_y - FLOOR_HEIGHT).abs() <= 0.75 {
+        } else if !at_top && (current_y - FLOOR_HEIGHT).abs() <= 0.75 {
             Some(FLOOR_HEIGHT)
         } else {
             None
         }
     };
 
-    if abs_x >= CHASM_HALF_WIDTH + 0.45 && abs_x <= WALL_OFFSET - 0.85 {
+    if at_bottom {
+        // Entire 28m chasm is a solid stone floor on floor 0!
+        if abs_x <= WALL_OFFSET - 0.85 {
+            return flat_level();
+        }
+    } else if abs_x > RAILING_OUTER_X && abs_x <= WALL_OFFSET - 0.85 {
         return flat_level();
     }
     if !kiosk {
         return None;
     }
 
-    if abs_x > WALL_OFFSET - 0.85 && abs_x <= WALL_OFFSET + 0.35 {
+    // Corridor-to-vestibule doorway (wall at 19.00..19.24; clearance 0.24m on vestibule side)
+    if abs_x > WALL_OFFSET - 0.85 && abs_x <= WALL_OFFSET + 0.48 {
         return if (-1.15..=1.15).contains(&z_rel) {
             flat_level()
         } else {
@@ -1242,9 +2049,10 @@ fn sample_walkable_height(player: &PlayerState, x: f32, z: f32, current_y: f32) 
         };
     }
 
-    if abs_x > WALL_OFFSET + 0.35 && abs_x <= VESTIBULE_OUTER {
+    // Main vestibule floor (bedroom wall starts at 21.29; keep 0.27m clearance at 21.02)
+    if abs_x > WALL_OFFSET + 0.48 && abs_x <= VESTIBULE_OUTER - 0.38 {
         if (-4.35..=4.35).contains(&z_rel) {
-            if abs_x >= 20.55 && (-0.78..=0.08).contains(&z_rel) {
+            if abs_x >= 20.55 && (-0.82..=0.12).contains(&z_rel) {
                 return None;
             }
             return flat_level();
@@ -1252,14 +2060,23 @@ fn sample_walkable_height(player: &PlayerState, x: f32, z: f32, current_y: f32) 
         return None;
     }
 
-    if abs_x > VESTIBULE_OUTER && abs_x <= VESTIBULE_OUTER + 0.45 {
-        if (0.92..=2.08).contains(&z_rel) {
+    // Stairwell entry apron (leads smoothly into the stairs at STAIR_START_X = 21.4)
+    if abs_x > VESTIBULE_OUTER - 0.38 && abs_x <= STAIR_START_X {
+        if (-4.25..=-1.75).contains(&z_rel) {
             return flat_level();
         }
     }
 
-    if abs_x > VESTIBULE_OUTER + 0.45 && abs_x <= ROOM_OUTER - 0.4 {
-        if (-0.32..=4.3).contains(&z_rel) {
+    // Bedroom doorway (opening is z_rel 0.69..2.31; keep 0.29m clearance from jambs)
+    if abs_x > VESTIBULE_OUTER - 0.38 && abs_x <= VESTIBULE_OUTER + 0.38 {
+        if (0.98..=2.02).contains(&z_rel) {
+            return flat_level();
+        }
+    }
+
+    // Bedroom interior (wall inner face is 21.51; start walkable interior at 21.78)
+    if abs_x > VESTIBULE_OUTER + 0.38 && abs_x <= ROOM_OUTER - 0.45 {
+        if (-0.30..=4.25).contains(&z_rel) {
             return flat_level();
         }
     }
@@ -1280,6 +2097,13 @@ fn sample_walkable_height(player: &PlayerState, x: f32, z: f32, current_y: f32) 
         let mut best_h: Option<f32> = None;
         let mut best_diff = 0.85;
         for k in [-1, 0, 1] {
+            // Cannot descend below floor 0, and cannot ascend above floor MAX!
+            if at_bottom && k < 0 {
+                continue;
+            }
+            if at_top && k >= 0 {
+                continue;
+            }
             let cand = k as f32 * FLOOR_HEIGHT + base_ramp_y;
             let diff = (cand - current_y).abs();
             if diff < best_diff {
@@ -1337,8 +2161,14 @@ pub fn raycast_hover_system(
             center: Vec3,
             size: Vec3,
         },
-        ReturnSlot,
-        Bed,
+        ReturnSlot {
+            center: Vec3,
+            size: Vec3,
+        },
+        Bed {
+            center: Vec3,
+            size: Vec3,
+        },
     }
     let mut raw_hit: Option<RawHit> = None;
 
@@ -1347,6 +2177,9 @@ pub fn raycast_hover_system(
     let face_sign = -ws;
 
     for dg in -1i64..=1i64 {
+        if !player.gallery.is_valid_offset(dg) {
+            continue;
+        }
         let z_center = dg as f32 * GALLERY_LENGTH;
         let kiosk_here = ((player.gallery.mod5() as i64 + dg).rem_euclid(5)) == 0;
 
@@ -1356,7 +2189,10 @@ pub fn raycast_hover_system(
             if let Some(t) = ray_aabb(origin, dir, chute_center - chute_half, chute_center + chute_half) {
                 if t < best_t {
                     best_t = t;
-                    raw_hit = Some(RawHit::ReturnSlot);
+                    raw_hit = Some(RawHit::ReturnSlot {
+                        center: chute_center,
+                        size: Vec3::new(0.56, 1.38, 0.68),
+                    });
                 }
             }
 
@@ -1376,7 +2212,14 @@ pub fn raycast_hover_system(
                 if let Some(t) = ray_aabb(origin, dir, center - half, center + half) {
                     if t < best_t {
                         best_t = t;
-                        raw_hit = Some(RawHit::Bed);
+                        raw_hit = Some(RawHit::Bed {
+                            center: Vec3::new(ws * bx, 0.30, z_center + bz),
+                            size: if rot {
+                                Vec3::new(1.80, 0.58, 0.96)
+                            } else {
+                                Vec3::new(0.96, 0.58, 1.80)
+                            },
+                        });
                     }
                 }
             }
@@ -1415,8 +2258,7 @@ pub fn raycast_hover_system(
                     let half = Vec3::new(0.15, 0.175, slot_step * 0.49);
                     if let Some(t) = ray_aabb(origin, dir, center - half, center + half) {
                         if t < best_t {
-                            best_t = t;
-                            let is_checked = daily_examined.contains_rel(
+                            let shelf_state = daily_examined.state_rel(
                                 player.day_rel_floor,
                                 player.day_rel_gallery.saturating_add(dg),
                                 wing,
@@ -1424,6 +2266,28 @@ pub fn raycast_hover_system(
                                 sh as u8,
                                 vol as u8,
                             );
+                            if shelf_state == Some(true) {
+                                continue;
+                            }
+                            let carried = session
+                                .save
+                                .in_hand
+                                .iter()
+                                .chain(session.save.satchel.iter().flatten())
+                                .any(|b| {
+                                    b.address.wing == wing
+                                        && b.address.bookcase == bc as u8
+                                        && b.address.shelf == sh as u8
+                                        && b.address.volume == vol as u8
+                                        && b.address.floor == player.floor
+                                        && b.address.gallery.signed_diff_from(&player.gallery)
+                                            == Some(dg)
+                                });
+                            if carried {
+                                continue;
+                            }
+                            best_t = t;
+                            let is_checked = shelf_state == Some(false);
                             let pull = if is_checked { 0.04 } else { 0.0 };
                             let exact_h = 0.33;
                             let exact_center = Vec3::new(
@@ -1450,8 +2314,20 @@ pub fn raycast_hover_system(
     // Only allocate/clone the winning 3.18M-bit BookAddress if it changed from last frame!
     match raw_hit {
         None => player.hover = None,
-        Some(RawHit::ReturnSlot) => player.hover = Some(HoverTarget::ReturnSlot),
-        Some(RawHit::Bed) => player.hover = Some(HoverTarget::Bed),
+        Some(RawHit::ReturnSlot { center, size }) => {
+            gizmos.cuboid(
+                Transform::from_translation(center).with_scale(size),
+                Color::srgb(1.0, 0.78, 0.34),
+            );
+            player.hover = Some(HoverTarget::ReturnSlot);
+        }
+        Some(RawHit::Bed { center, size }) => {
+            gizmos.cuboid(
+                Transform::from_translation(center).with_scale(size),
+                Color::srgb(1.0, 0.78, 0.34),
+            );
+            player.hover = Some(HoverTarget::Bed);
+        }
         Some(RawHit::Book {
             dg,
             bookcase,
