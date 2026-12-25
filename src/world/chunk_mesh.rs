@@ -1,0 +1,697 @@
+use crate::constants::{
+    Wing, BOOKCASES_PER_GALLERY, BOOKS_PER_SHELF, CHASM_HALF_WIDTH, CLEAR_HEIGHT, FLOOR_HEIGHT,
+    GALLERY_LENGTH, SHELVES_PER_BOOKCASE, SLAB_THICKNESS, STAIR_LANDING_X, STAIR_START_X,
+    WALKWAY_WIDTH, WALL_OFFSET,
+};
+use bevy::prelude::*;
+use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::render::render_asset::RenderAssetUsages;
+
+pub const CHUNK_FLOORS: i64 = 4;
+pub const CHUNK_GALLERIES: i64 = 4;
+
+/// Expansive render distance powered by 3-tier LODs:
+/// - 13 chunks along Z = 52 galleries = 520 meters of endless corridors
+/// - 13 chunks along Y = 52 floors (26 above, 26 below) = 218 meters of vertical abyss
+pub const CHUNK_RADIUS_Z: i64 = 6;
+pub const CHUNK_RADIUS_Y: i64 = 6;
+
+pub const UNIFORM_BOOK_COLOR: [f32; 3] = [0.30, 0.14, 0.11];
+const UNIFORM_BOOK_LOD_COLOR: [f32; 3] = [0.27, 0.125, 0.098];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkLod {
+    Lod0,
+    Lod1,
+    Lod2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalExaminedBook {
+    pub local_floor: u8,   // 0..3
+    pub local_gallery: u8, // 0..3
+    pub wing: Wing,
+    pub bookcase: u8,
+    pub shelf: u8,
+    pub volume: u8,
+}
+
+pub struct BuiltChunkData {
+    pub chunk_floor_low64: u64,
+    pub chunk_gallery_low64: u64,
+    pub lod: ChunkLod,
+    pub matte_mesh: Mesh,
+    pub metal_mesh: Mesh,
+    pub books_mesh: Mesh,
+    pub overhead_bulbs_mesh: Mesh,
+    pub warm_glow_mesh: Mesh,
+}
+
+struct MeshAccum {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+impl MeshAccum {
+    fn with_capacity(boxes: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(boxes * 24),
+            normals: Vec::with_capacity(boxes * 24),
+            colors: Vec::with_capacity(boxes * 24),
+            indices: Vec::with_capacity(boxes * 36),
+        }
+    }
+
+    #[inline]
+    fn push_quad(&mut self, verts: [[f32; 3]; 4], normal: [f32; 3], col: [f32; 4]) {
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(&verts);
+        self.normals.extend_from_slice(&[normal; 4]);
+        self.colors.extend_from_slice(&[col; 4]);
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    #[inline]
+    fn push_box(&mut self, center: Vec3, size: Vec3, color: [f32; 3]) {
+        let hx = size.x * 0.5;
+        let hy = size.y * 0.5;
+        let hz = size.z * 0.5;
+        let cx = center.x;
+        let cy = center.y;
+        let cz = center.z;
+        let col = [color[0], color[1], color[2], 1.0];
+
+        self.push_quad(
+            [
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz + hz],
+            ],
+            [1.0, 0.0, 0.0],
+            col,
+        );
+        self.push_quad(
+            [
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz - hz],
+            ],
+            [-1.0, 0.0, 0.0],
+            col,
+        );
+        self.push_quad(
+            [
+                [cx - hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+            ],
+            [0.0, 1.0, 0.0],
+            col,
+        );
+        self.push_quad(
+            [
+                [cx - hx, cy - hy, cz - hz],
+                [cx + hx, cy - hy, cz - hz],
+                [cx + hx, cy - hy, cz + hz],
+                [cx - hx, cy - hy, cz + hz],
+            ],
+            [0.0, -1.0, 0.0],
+            col,
+        );
+        self.push_quad(
+            [
+                [cx - hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+            ],
+            [0.0, 0.0, 1.0],
+            col,
+        );
+        self.push_quad(
+            [
+                [cx + hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+            ],
+            [0.0, 0.0, -1.0],
+            col,
+        );
+    }
+
+    #[inline]
+    fn push_book_visible(&mut self, center: Vec3, size: Vec3, face_sign: f32, color: [f32; 3]) {
+        let hx = size.x * 0.5;
+        let hy = size.y * 0.5;
+        let hz = size.z * 0.5;
+        let cx = center.x;
+        let cy = center.y;
+        let cz = center.z;
+        let col = [color[0], color[1], color[2], 1.0];
+
+        if face_sign > 0.0 {
+            self.push_quad(
+                [
+                    [cx + hx, cy - hy, cz + hz],
+                    [cx + hx, cy - hy, cz - hz],
+                    [cx + hx, cy + hy, cz - hz],
+                    [cx + hx, cy + hy, cz + hz],
+                ],
+                [1.0, 0.0, 0.0],
+                col,
+            );
+        } else {
+            self.push_quad(
+                [
+                    [cx - hx, cy - hy, cz - hz],
+                    [cx - hx, cy - hy, cz + hz],
+                    [cx - hx, cy + hy, cz + hz],
+                    [cx - hx, cy + hy, cz - hz],
+                ],
+                [-1.0, 0.0, 0.0],
+                col,
+            );
+        }
+        let top_col = [0.76, 0.70, 0.58, 1.0];
+        self.push_quad(
+            [
+                [cx - hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx + hx, cy + hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+            ],
+            [0.0, 1.0, 0.0],
+            top_col,
+        );
+        let side_col = [color[0] * 0.85, color[1] * 0.85, color[2] * 0.85, 1.0];
+        self.push_quad(
+            [
+                [cx - hx, cy - hy, cz + hz],
+                [cx + hx, cy - hy, cz + hz],
+                [cx + hx, cy + hy, cz + hz],
+                [cx - hx, cy + hy, cz + hz],
+            ],
+            [0.0, 0.0, 1.0],
+            side_col,
+        );
+        self.push_quad(
+            [
+                [cx + hx, cy - hy, cz - hz],
+                [cx - hx, cy - hy, cz - hz],
+                [cx - hx, cy + hy, cz - hz],
+                [cx + hx, cy + hy, cz - hz],
+            ],
+            [0.0, 0.0, -1.0],
+            side_col,
+        );
+    }
+
+    fn into_mesh(self) -> Mesh {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        let uvs = vec![[0.0, 0.0]; self.positions.len()];
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        mesh.insert_indices(Indices::U32(self.indices));
+        mesh
+    }
+}
+
+pub fn build_chunk_data(
+    chunk_floor_low64: u64,
+    chunk_gallery_low64: u64,
+    gallery_base_mod5: u8,
+    lod: ChunkLod,
+    local_examined: &[LocalExaminedBook],
+) -> BuiltChunkData {
+    match lod {
+        ChunkLod::Lod0 => build_lod0_or_lod1(
+            chunk_floor_low64,
+            chunk_gallery_low64,
+            gallery_base_mod5,
+            ChunkLod::Lod0,
+            local_examined,
+        ),
+        ChunkLod::Lod1 => build_lod0_or_lod1(
+            chunk_floor_low64,
+            chunk_gallery_low64,
+            gallery_base_mod5,
+            ChunkLod::Lod1,
+            &[],
+        ),
+        ChunkLod::Lod2 => build_lod2(chunk_floor_low64, chunk_gallery_low64),
+    }
+}
+
+const COL_STONE_A: [f32; 3] = [0.64, 0.56, 0.45];
+const COL_STONE_B: [f32; 3] = [0.58, 0.50, 0.40];
+const COL_STAIR: [f32; 3] = [0.56, 0.49, 0.39];
+const COL_WALL: [f32; 3] = [0.71, 0.64, 0.53];
+const COL_BEAM: [f32; 3] = [0.62, 0.54, 0.44];
+const COL_OAK: [f32; 3] = [0.24, 0.13, 0.07];
+const COL_IRON: [f32; 3] = [0.11, 0.11, 0.12];
+const COL_BRASS: [f32; 3] = [0.68, 0.48, 0.18];
+const COL_MATTRESS: [f32; 3] = [0.86, 0.82, 0.74];
+const COL_BLANKET: [f32; 3] = [0.21, 0.27, 0.33];
+const COL_BULB: [f32; 3] = [1.0, 0.98, 0.92];
+const COL_WARM: [f32; 3] = [1.0, 0.72, 0.28];
+
+fn build_lod2(chunk_floor_low64: u64, chunk_gallery_low64: u64) -> BuiltChunkData {
+    let mut matte = MeshAccum::with_capacity(96);
+    let mut metal = MeshAccum::with_capacity(32);
+    let mut books = MeshAccum::with_capacity(32);
+    let mut bulbs = MeshAccum::with_capacity(32);
+    let warm_glow = MeshAccum::with_capacity(0);
+
+    let span_z = CHUNK_GALLERIES as f32 * GALLERY_LENGTH;
+    let z_mid = (CHUNK_GALLERIES as f32 - 1.0) * 0.5 * GALLERY_LENGTH;
+
+    for lf in 0..CHUNK_FLOORS {
+        let y_base = lf as f32 * FLOOR_HEIGHT;
+
+        for wing in [Wing::West, Wing::East] {
+            let ws = wing.sign();
+            let face_sign = -ws;
+            let deck_x = ws * (CHASM_HALF_WIDTH + WALKWAY_WIDTH * 0.5);
+
+            matte.push_box(
+                Vec3::new(deck_x, y_base - SLAB_THICKNESS * 0.5, z_mid),
+                Vec3::new(WALKWAY_WIDTH, SLAB_THICKNESS, span_z),
+                COL_STONE_A,
+            );
+            matte.push_box(
+                Vec3::new(ws * (WALL_OFFSET + 0.12), y_base + CLEAR_HEIGHT * 0.5, z_mid),
+                Vec3::new(0.24, CLEAR_HEIGHT, span_z),
+                COL_WALL,
+            );
+            matte.push_box(
+                Vec3::new(ws * WALL_OFFSET + face_sign * 0.22, y_base + 3.15, z_mid),
+                Vec3::new(0.46, 0.1, span_z),
+                COL_OAK,
+            );
+            matte.push_box(
+                Vec3::new(ws * WALL_OFFSET + face_sign * 0.22, y_base + 0.40, z_mid),
+                Vec3::new(0.46, 0.1, span_z),
+                COL_OAK,
+            );
+            books.push_box(
+                Vec3::new(ws * WALL_OFFSET + face_sign * 0.20, y_base + 1.78, z_mid),
+                Vec3::new(0.32, 2.66, span_z),
+                UNIFORM_BOOK_LOD_COLOR,
+            );
+            metal.push_box(
+                Vec3::new(ws * (CHASM_HALF_WIDTH + 0.08), y_base + 1.05, z_mid),
+                Vec3::new(0.08, 0.10, span_z),
+                COL_IRON,
+            );
+            for lg in [0, 2] {
+                let zc = lg as f32 * GALLERY_LENGTH + GALLERY_LENGTH * 0.5;
+                bulbs.push_box(
+                    Vec3::new(ws * (CHASM_HALF_WIDTH + 2.5), y_base + CLEAR_HEIGHT - 0.07, zc),
+                    Vec3::new(0.32, 0.1, 3.2),
+                    COL_BULB,
+                );
+            }
+        }
+    }
+
+    BuiltChunkData {
+        chunk_floor_low64,
+        chunk_gallery_low64,
+        lod: ChunkLod::Lod2,
+        matte_mesh: matte.into_mesh(),
+        metal_mesh: metal.into_mesh(),
+        books_mesh: books.into_mesh(),
+        overhead_bulbs_mesh: bulbs.into_mesh(),
+        warm_glow_mesh: warm_glow.into_mesh(),
+    }
+}
+
+fn build_lod0_or_lod1(
+    chunk_floor_low64: u64,
+    chunk_gallery_low64: u64,
+    gallery_base_mod5: u8,
+    lod: ChunkLod,
+    local_examined: &[LocalExaminedBook],
+) -> BuiltChunkData {
+    let is_lod0 = lod == ChunkLod::Lod0;
+    let mut matte = MeshAccum::with_capacity(if is_lod0 { 1600 } else { 700 });
+    let mut metal = MeshAccum::with_capacity(if is_lod0 { 500 } else { 120 });
+    let mut books = MeshAccum::with_capacity(if is_lod0 { 14000 } else { 700 });
+    let mut bulbs = MeshAccum::with_capacity(48);
+    let mut warm_glow = MeshAccum::with_capacity(16);
+
+    for lf in 0..CHUNK_FLOORS {
+        let y_base = lf as f32 * FLOOR_HEIGHT;
+
+        for lg in 0..CHUNK_GALLERIES {
+            let z_center = lg as f32 * GALLERY_LENGTH;
+            let kiosk_here = ((gallery_base_mod5 as i64 + lg) % 5) == 0;
+
+            let case_offsets: [f32; 4] = if kiosk_here {
+                [-4.0, -2.35, 2.35, 4.0]
+            } else {
+                [-3.6, -1.2, 1.2, 3.6]
+            };
+            let case_width: f32 = if kiosk_here { 1.52 } else { 2.12 };
+
+            for wing in [Wing::West, Wing::East] {
+                let ws = wing.sign();
+                let face_sign = -ws;
+                let deck_x = ws * (CHASM_HALF_WIDTH + WALKWAY_WIDTH * 0.5);
+
+                let stone_col = if ((lf + lg) & 1) == 0 {
+                    COL_STONE_A
+                } else {
+                    COL_STONE_B
+                };
+                matte.push_box(
+                    Vec3::new(deck_x, y_base - SLAB_THICKNESS * 0.5, z_center),
+                    Vec3::new(WALKWAY_WIDTH, SLAB_THICKNESS, GALLERY_LENGTH),
+                    stone_col,
+                );
+
+                let rail_x = ws * (CHASM_HALF_WIDTH + 0.08);
+                metal.push_box(
+                    Vec3::new(rail_x, y_base + 1.05, z_center),
+                    Vec3::new(0.08, 0.08, GALLERY_LENGTH),
+                    COL_IRON,
+                );
+                metal.push_box(
+                    Vec3::new(rail_x, y_base + 0.55, z_center),
+                    Vec3::new(0.05, 0.05, GALLERY_LENGTH),
+                    COL_IRON,
+                );
+                if is_lod0 {
+                    for b in 0..10 {
+                        let bz = z_center - 4.5 + b as f32;
+                        metal.push_box(
+                            Vec3::new(rail_x, y_base + 0.525, bz),
+                            Vec3::new(0.05, 1.05, 0.05),
+                            COL_IRON,
+                        );
+                    }
+                }
+
+                let seam_z = z_center - GALLERY_LENGTH * 0.5;
+                matte.push_box(
+                    Vec3::new(ws * (WALL_OFFSET - 0.2), y_base + CLEAR_HEIGHT * 0.5, seam_z),
+                    Vec3::new(0.38, CLEAR_HEIGHT, 0.34),
+                    COL_WALL,
+                );
+                metal.push_box(
+                    Vec3::new(ws * (CHASM_HALF_WIDTH + 0.1), y_base + CLEAR_HEIGHT * 0.5, seam_z),
+                    Vec3::new(0.16, CLEAR_HEIGHT, 0.16),
+                    COL_IRON,
+                );
+                matte.push_box(
+                    Vec3::new(deck_x, y_base + CLEAR_HEIGHT - 0.12, seam_z),
+                    Vec3::new(WALKWAY_WIDTH - 0.04, 0.24, 0.32),
+                    COL_BEAM,
+                );
+
+                bulbs.push_box(
+                    Vec3::new(
+                        ws * (CHASM_HALF_WIDTH + 2.5),
+                        y_base + CLEAR_HEIGHT - 0.07,
+                        z_center,
+                    ),
+                    Vec3::new(0.32, 0.1, 1.8),
+                    COL_BULB,
+                );
+
+                let wall_x = ws * (WALL_OFFSET + 0.12);
+                if !kiosk_here {
+                    matte.push_box(
+                        Vec3::new(wall_x, y_base + CLEAR_HEIGHT * 0.5, z_center),
+                        Vec3::new(0.24, CLEAR_HEIGHT, GALLERY_LENGTH),
+                        COL_WALL,
+                    );
+                } else {
+                    for seg_z in [-3.225_f32, 3.225_f32] {
+                        matte.push_box(
+                            Vec3::new(wall_x, y_base + CLEAR_HEIGHT * 0.5, z_center + seg_z),
+                            Vec3::new(0.24, CLEAR_HEIGHT, 3.55),
+                            COL_WALL,
+                        );
+                    }
+                    let lintel_h = CLEAR_HEIGHT - 3.0;
+                    matte.push_box(
+                        Vec3::new(wall_x, y_base + 3.0 + lintel_h * 0.5, z_center),
+                        Vec3::new(0.24, lintel_h, 2.9),
+                        COL_WALL,
+                    );
+
+                    if is_lod0 {
+                        build_kiosk_room_and_stairs_geometry(
+                            &mut matte,
+                            &mut metal,
+                            &mut bulbs,
+                            &mut warm_glow,
+                            ws,
+                            y_base,
+                            z_center,
+                        );
+                    }
+                }
+
+                let frame_depth = 0.44;
+                let case_x = ws * WALL_OFFSET + face_sign * (frame_depth * 0.5);
+                let usable_width = case_width - 0.12;
+
+                for bc in 0..BOOKCASES_PER_GALLERY {
+                    let z_case = z_center + case_offsets[bc];
+
+                    matte.push_box(
+                        Vec3::new(ws * WALL_OFFSET + face_sign * 0.04, y_base + 1.6, z_case),
+                        Vec3::new(0.05, 3.1, case_width),
+                        COL_OAK,
+                    );
+                    matte.push_box(
+                        Vec3::new(case_x, y_base + 1.6, z_case - case_width * 0.5),
+                        Vec3::new(frame_depth, 3.1, 0.06),
+                        COL_OAK,
+                    );
+                    matte.push_box(
+                        Vec3::new(case_x, y_base + 1.6, z_case + case_width * 0.5),
+                        Vec3::new(frame_depth, 3.1, 0.06),
+                        COL_OAK,
+                    );
+                    matte.push_box(
+                        Vec3::new(case_x, y_base + 3.15, z_case),
+                        Vec3::new(frame_depth + 0.06, 0.08, case_width + 0.06),
+                        COL_OAK,
+                    );
+
+                    for sh in 0..SHELVES_PER_BOOKCASE {
+                        let shelf_y = y_base + 0.42 + sh as f32 * 0.52;
+                        matte.push_box(
+                            Vec3::new(case_x, shelf_y, z_case),
+                            Vec3::new(frame_depth, 0.04, case_width),
+                            COL_OAK,
+                        );
+
+                        if is_lod0 {
+                            let slot_step = usable_width / BOOKS_PER_SHELF as f32;
+                            let book_h = 0.33;
+                            let book_t = (slot_step * 0.86).min(0.048);
+
+                            for vol in 0..BOOKS_PER_SHELF {
+                                let pull = if !local_examined.is_empty() {
+                                    let probe = LocalExaminedBook {
+                                        local_floor: lf as u8,
+                                        local_gallery: lg as u8,
+                                        wing,
+                                        bookcase: bc as u8,
+                                        shelf: sh as u8,
+                                        volume: vol as u8,
+                                    };
+                                    if local_examined.contains(&probe) {
+                                        0.04
+                                    } else {
+                                        0.0
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                let book_x = ws * WALL_OFFSET + face_sign * (0.24 + pull);
+                                let book_z =
+                                    z_case - usable_width * 0.5 + (vol as f32 + 0.5) * slot_step;
+
+                                books.push_book_visible(
+                                    Vec3::new(book_x, shelf_y + 0.02 + book_h * 0.5, book_z),
+                                    Vec3::new(0.24, book_h, book_t),
+                                    face_sign,
+                                    UNIFORM_BOOK_COLOR,
+                                );
+                            }
+                        } else {
+                            books.push_book_visible(
+                                Vec3::new(
+                                    ws * WALL_OFFSET + face_sign * 0.24,
+                                    shelf_y + 0.02 + 0.165,
+                                    z_case,
+                                ),
+                                Vec3::new(0.24, 0.33, usable_width),
+                                face_sign,
+                                UNIFORM_BOOK_LOD_COLOR,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    BuiltChunkData {
+        chunk_floor_low64,
+        chunk_gallery_low64,
+        lod,
+        matte_mesh: matte.into_mesh(),
+        metal_mesh: metal.into_mesh(),
+        books_mesh: books.into_mesh(),
+        overhead_bulbs_mesh: bulbs.into_mesh(),
+        warm_glow_mesh: warm_glow.into_mesh(),
+    }
+}
+
+fn build_kiosk_room_and_stairs_geometry(
+    matte: &mut MeshAccum,
+    metal: &mut MeshAccum,
+    bulbs: &mut MeshAccum,
+    warm_glow: &mut MeshAccum,
+    ws: f32,
+    y_base: f32,
+    z_center: f32,
+) {
+    let add = |acc: &mut MeshAccum,
+               w: f32,
+               h: f32,
+               d: f32,
+               abs_x: f32,
+               y: f32,
+               z_rel: f32,
+               col: [f32; 3]| {
+        acc.push_box(
+            Vec3::new(ws * abs_x, y_base + y, z_center + z_rel),
+            Vec3::new(w, h, d),
+            col,
+        );
+    };
+
+    add(matte, 2.4, SLAB_THICKNESS, 9.2, 20.2, -SLAB_THICKNESS * 0.5, 0.0, COL_STONE_A);
+    add(matte, 2.38, CLEAR_HEIGHT, 0.22, 20.2, CLEAR_HEIGHT * 0.5, -4.65, COL_WALL);
+    add(matte, 2.38, CLEAR_HEIGHT, 0.22, 20.2, CLEAR_HEIGHT * 0.5, 4.65, COL_WALL);
+
+    add(matte, 0.22, CLEAR_HEIGHT, 2.08, 21.4, CLEAR_HEIGHT * 0.5, -0.35, COL_WALL);
+    add(matte, 0.22, CLEAR_HEIGHT, 2.28, 21.4, CLEAR_HEIGHT * 0.5, 3.45, COL_WALL);
+    add(
+        matte,
+        0.22,
+        CLEAR_HEIGHT - 2.6,
+        1.6,
+        21.4,
+        2.6 + (CLEAR_HEIGHT - 2.6) * 0.5,
+        1.5,
+        COL_WALL,
+    );
+
+    add(metal, 0.5, 1.35, 0.62, 21.02, 0.675, -0.35, COL_IRON);
+    add(metal, 0.04, 0.18, 0.44, 20.77, 1.08, -0.35, COL_BRASS);
+    add(warm_glow, 0.06, 0.09, 0.36, 20.74, 1.08, -0.35, COL_WARM);
+
+    add(matte, 7.0, SLAB_THICKNESS, 5.3, 24.9, -SLAB_THICKNESS * 0.5, 1.95, COL_STONE_A);
+    add(matte, 0.24, CLEAR_HEIGHT, 5.3, 28.45, CLEAR_HEIGHT * 0.5, 1.95, COL_WALL);
+    add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, 4.65, COL_WALL);
+    add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, -0.7, COL_WALL);
+    add(bulbs, 1.8, 0.1, 0.32, 24.9, CLEAR_HEIGHT - 0.08, 2.0, COL_BULB);
+    add(warm_glow, 0.12, 0.12, 0.12, 22.0, 2.2, 2.5, COL_WARM);
+
+    let beds: [(f32, f32, bool); 4] = [
+        (23.0, 3.9, false),
+        (25.8, 3.9, false),
+        (27.35, 2.35, true),
+        (27.35, 0.45, true),
+    ];
+    for (bx, bz, rot) in beds {
+        let len_x = if rot { 1.75 } else { 0.92 };
+        let len_z = if rot { 0.92 } else { 1.75 };
+        add(matte, len_x, 0.26, len_z, bx, 0.13, bz, COL_OAK);
+        add(matte, len_x * 0.94, 0.2, len_z * 0.94, bx, 0.36, bz, COL_MATTRESS);
+        add(
+            matte,
+            if rot { len_x * 0.62 } else { len_x * 0.96 },
+            0.06,
+            if rot { len_z * 0.96 } else { len_z * 0.62 },
+            if rot { bx - 0.22 } else { bx },
+            0.49,
+            if rot { bz } else { bz - 0.22 },
+            COL_BLANKET,
+        );
+        add(
+            matte,
+            if rot { 0.34 } else { 0.56 },
+            0.12,
+            if rot { 0.56 } else { 0.34 },
+            if rot { bx + 0.58 } else { bx },
+            0.52,
+            if rot { bz } else { bz + 0.58 },
+            COL_MATTRESS,
+        );
+    }
+
+    add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, -4.65, COL_WALL);
+    add(matte, 6.88, CLEAR_HEIGHT, 0.24, 24.95, CLEAR_HEIGHT * 0.5, -1.35, COL_WALL);
+    add(matte, 0.24, CLEAR_HEIGHT, 3.3, 28.45, CLEAR_HEIGHT * 0.5, -3.0, COL_WALL);
+
+    const STEPS: usize = 12;
+    let step_run = (STAIR_LANDING_X - STAIR_START_X) / STEPS as f32;
+    let step_rise = (FLOOR_HEIGHT * 0.5) / STEPS as f32;
+
+    for s in 0..STEPS {
+        let sx = STAIR_START_X + (s as f32 + 0.5) * step_run;
+        let sy = (s as f32 + 1.0) * step_rise;
+        add(
+            matte,
+            step_run - 0.004,
+            step_rise * 1.15,
+            1.4,
+            sx,
+            sy - step_rise * 0.575,
+            -3.75,
+            COL_STAIR,
+        );
+    }
+    add(matte, 1.92, 0.24, 3.0, 27.36, FLOOR_HEIGHT * 0.5 - 0.12, -3.0, COL_STAIR);
+    for s in 0..STEPS {
+        let sx = STAIR_LANDING_X - (s as f32 + 0.5) * step_run;
+        let sy = FLOOR_HEIGHT * 0.5 + (s as f32 + 1.0) * step_rise;
+        add(
+            matte,
+            step_run - 0.004,
+            step_rise * 1.15,
+            1.4,
+            sx,
+            sy - step_rise * 0.575,
+            -2.25,
+            COL_STAIR,
+        );
+    }
+
+    add(metal, 4.95, 0.08, 0.08, 23.9, FLOOR_HEIGHT * 0.5 + 0.9, -3.0, COL_IRON);
+    for i in 0..5 {
+        let px = 21.6 + i as f32 * 1.15;
+        add(metal, 0.06, CLEAR_HEIGHT, 0.06, px, CLEAR_HEIGHT * 0.5, -3.0, COL_IRON);
+    }
+}

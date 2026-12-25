@@ -1,4 +1,4 @@
-node_modules/
-dist/
-*.local
-.DS_Store
+/target
+save.json
+life_story_*.txt
+*.pdb
