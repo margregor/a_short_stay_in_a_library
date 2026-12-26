@@ -29,18 +29,6 @@ jobs:
             bin_name: a_short_stay_in_a_library
             archive_ext: tar.gz
             run_tests: true
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            bin_name: a_short_stay_in_a_library
-            archive_ext: tar.gz
-            run_tests: true
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            bin_name: a_short_stay_in_a_library
-            archive_ext: tar.gz
-            run_tests: false
 
     steps:
       - name: Checkout repository

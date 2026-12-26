@@ -20,7 +20,8 @@ use crate::story::generate_life_story;
 use crate::ui::{
     despawn_modals, gameplay_input_system, modal_button_system, rebuild_active_modal_system,
     setup_hud, tick_return_slot_drop_system, title_typing_system, update_hud_system,
-    BookReaderState, JournalUiState, PauseUiState, ReturnSlotState, TitleInputState,
+    update_web_virtual_cursor_system, BookReaderState, JournalUiState, PauseUiState,
+    ReturnSlotState, TitleInputState, WebVirtualCursor,
 };
 use crate::world::{
     day_night_and_time_system, frame_pacer_system, player_movement_system, raycast_hover_system,
@@ -181,6 +182,7 @@ fn main() {
         .insert_resource(ReturnSlotState::default())
         .insert_resource(JournalUiState::default())
         .insert_resource(PauseUiState::default())
+        .insert_resource(WebVirtualCursor::default())
         .add_systems(Startup, (setup_world_scene, setup_audio_bank, setup_hud))
         .add_systems(OnEnter(GameMode::Playing), despawn_modals)
         .add_systems(
@@ -202,6 +204,7 @@ fn main() {
                     gameplay_input_system,
                     title_typing_system,
                     rebuild_active_modal_system,
+                    update_web_virtual_cursor_system,
                     modal_button_system,
                     update_hud_system,
                 )

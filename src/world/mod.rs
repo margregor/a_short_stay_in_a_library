@@ -1029,6 +1029,8 @@ pub struct CursorReleaseState {
     pub released_by_os: bool,
     pub just_relocked: bool,
     #[cfg(target_arch = "wasm32")]
+    pub pointer_locked: bool,
+    #[cfg(target_arch = "wasm32")]
     pub was_pointer_locked: bool,
 }
 
@@ -1222,34 +1224,55 @@ pub fn sync_cursor_grab_system(
         window.cursor_options.grab_mode = CursorGrabMode::None;
     }
 
-    if *mode.get() == GameMode::Playing {
-        WANTS_POINTER_LOCK.with(|c| c.set(true));
-        if pointer_locked {
-            if !cursor_state.was_pointer_locked {
-                cursor_state.just_relocked = true;
-            }
+    let cur_mode = *mode.get();
+    cursor_state.pointer_locked = pointer_locked;
+
+    match cur_mode {
+        GameMode::Title => {
+            WANTS_POINTER_LOCK.with(|c| c.set(false));
             cursor_state.released_by_os = false;
-            if window.cursor_options.visible {
-                window.cursor_options.visible = false;
+            cursor_state.was_pointer_locked = false;
+            if pointer_locked {
+                if let Some(d) = doc {
+                    d.exit_pointer_lock();
+                }
+                cursor_state.pointer_locked = false;
             }
-        } else {
-            cursor_state.released_by_os = true;
             if !window.cursor_options.visible {
                 window.cursor_options.visible = true;
             }
         }
-        cursor_state.was_pointer_locked = pointer_locked;
-    } else {
-        WANTS_POINTER_LOCK.with(|c| c.set(false));
-        cursor_state.released_by_os = false;
-        cursor_state.was_pointer_locked = false;
-        if pointer_locked {
-            if let Some(d) = doc {
-                d.exit_pointer_lock();
+        GameMode::Playing => {
+            WANTS_POINTER_LOCK.with(|c| c.set(true));
+            if pointer_locked {
+                if !cursor_state.was_pointer_locked {
+                    cursor_state.just_relocked = true;
+                }
+                cursor_state.released_by_os = false;
+                if window.cursor_options.visible {
+                    window.cursor_options.visible = false;
+                }
+            } else {
+                cursor_state.released_by_os = true;
+                if !window.cursor_options.visible {
+                    window.cursor_options.visible = true;
+                }
             }
+            cursor_state.was_pointer_locked = pointer_locked;
         }
-        if !window.cursor_options.visible {
-            window.cursor_options.visible = true;
+        // In-game modals (BookReader, ReturnSlot, Journal, Pause, Ascension):
+        // Keep browser pointer lock active and drive our software cursor instead of
+        // calling exit_pointer_lock() (avoids Chrome/Firefox 1.25s relock cooldown!).
+        // If the user explicitly pressed Esc, pointer_locked is false and the real
+        // browser cursor works natively on modal buttons.
+        _ => {
+            WANTS_POINTER_LOCK.with(|c| c.set(false));
+            cursor_state.released_by_os = !pointer_locked;
+            cursor_state.was_pointer_locked = pointer_locked;
+            let want_visible = !pointer_locked;
+            if window.cursor_options.visible != want_visible {
+                window.cursor_options.visible = want_visible;
+            }
         }
     }
 }

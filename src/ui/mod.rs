@@ -17,7 +17,17 @@ use crate::world::{
 };
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::keyboard::KeyboardInput;
+#[cfg(target_arch = "wasm32")]
+use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use bevy::render::render_asset::RenderAssetUsages;
+#[cfg(target_arch = "wasm32")]
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+#[cfg(target_arch = "wasm32")]
+use bevy::ui::UiStack;
+#[cfg(target_arch = "wasm32")]
+use bevy::window::PrimaryWindow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 
@@ -67,6 +77,18 @@ pub struct PauseUiState {
     pub listening_for: Option<ControlAction>,
     pub dirty: bool,
 }
+
+#[derive(Resource, Default)]
+pub struct WebVirtualCursor {
+    #[cfg(target_arch = "wasm32")]
+    pub active: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub pos: Vec2,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Component)]
+pub struct WebVirtualCursorNode;
 
 #[derive(Component)]
 pub struct HudRoot;
@@ -125,7 +147,76 @@ const COL_BTN_HOVER: Color = Color::srgba(0.32, 0.22, 0.13, 0.98);
 const COL_BTN_PRIMARY: Color = Color::srgba(0.38, 0.25, 0.12, 0.98);
 const COL_BTN_DANGER: Color = Color::srgba(0.38, 0.14, 0.11, 0.96);
 
-pub fn setup_hud(mut commands: Commands) {
+#[cfg(target_arch = "wasm32")]
+fn build_software_cursor_image() -> Image {
+    // 16x22 classic arrow pointer with hotspot at top-left (0, 0).
+    // '#' = dark espresso outline, '.' = warm ivory fill, ' ' = transparent.
+    const PATTERN: [&str; 22] = [
+        "#               ",
+        "##              ",
+        "#.#             ",
+        "#..#            ",
+        "#...#           ",
+        "#....#          ",
+        "#.....#         ",
+        "#......#        ",
+        "#.......#       ",
+        "#........#      ",
+        "#.........#     ",
+        "#..........#    ",
+        "#...........#   ",
+        "#......######   ",
+        "#...#..#        ",
+        "#..# #..#       ",
+        "#.#  #..#       ",
+        "##    #..#      ",
+        "#     #..#      ",
+        "       #..#     ",
+        "       #..#     ",
+        "        ##      ",
+    ];
+    let w = 16u32;
+    let h = PATTERN.len() as u32;
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for (y, row) in PATTERN.iter().enumerate() {
+        for (x, ch) in row.bytes().enumerate() {
+            let idx = (y * w as usize + x) * 4;
+            match ch {
+                b'#' => {
+                    data[idx] = 22;
+                    data[idx + 1] = 16;
+                    data[idx + 2] = 11;
+                    data[idx + 3] = 255;
+                }
+                b'.' => {
+                    data[idx] = 250;
+                    data[idx + 1] = 242;
+                    data[idx + 2] = 224;
+                    data[idx + 3] = 255;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut img = Image::new(
+        Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.sampler = bevy::image::ImageSampler::nearest();
+    img
+}
+
+pub fn setup_hud(
+    mut commands: Commands,
+    #[cfg(target_arch = "wasm32")] mut images: ResMut<Assets<Image>>,
+) {
     commands
         .spawn((
             Node {
@@ -208,6 +299,129 @@ pub fn setup_hud(mut commands: Commands) {
         GlobalZIndex(90),
         HudFadeOverlay,
     ));
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let cursor_tex = images.add(build_software_cursor_image());
+        commands.spawn((
+            ImageNode::new(cursor_tex),
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Px(16.0),
+                height: Val::Px(22.0),
+                ..default()
+            },
+            Visibility::Hidden,
+            GlobalZIndex(100),
+            WebVirtualCursorNode,
+        ));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn update_web_virtual_cursor_system() {}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn update_web_virtual_cursor_system(
+    mode: Res<State<GameMode>>,
+    cursor_state: Res<CursorReleaseState>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut mouse_motion: EventReader<MouseMotion>,
+    mut virtual_cursor: ResMut<WebVirtualCursor>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    ui_stack: Res<UiStack>,
+    mut cursor_node_q: Query<(&mut Node, &mut Visibility), With<WebVirtualCursorNode>>,
+    mut buttons_q: Query<
+        (
+            &ComputedNode,
+            &GlobalTransform,
+            Option<&CalculatedClip>,
+            &ViewVisibility,
+            &mut Interaction,
+        ),
+        With<Button>,
+    >,
+) {
+    let in_modal = !matches!(*mode.get(), GameMode::Playing | GameMode::Title);
+    let should_be_active = in_modal && cursor_state.pointer_locked;
+
+    if !should_be_active {
+        virtual_cursor.active = false;
+        mouse_motion.clear();
+        if let Ok((_, mut vis)) = cursor_node_q.get_single_mut() {
+            if *vis != Visibility::Hidden {
+                *vis = Visibility::Hidden;
+            }
+        }
+        return;
+    }
+
+    let Ok(window) = windows.get_single() else {
+        mouse_motion.clear();
+        return;
+    };
+
+    let w = window.width().max(1.0);
+    let h = window.height().max(1.0);
+    if !virtual_cursor.active {
+        virtual_cursor.active = true;
+        virtual_cursor.pos = Vec2::new(w * 0.5, h * 0.5);
+        mouse_motion.clear();
+    } else {
+        for ev in mouse_motion.read() {
+            virtual_cursor.pos += ev.delta;
+        }
+        virtual_cursor.pos.x = virtual_cursor.pos.x.clamp(0.0, w - 1.0);
+        virtual_cursor.pos.y = virtual_cursor.pos.y.clamp(0.0, h - 1.0);
+    }
+
+    if let Ok((mut node, mut vis)) = cursor_node_q.get_single_mut() {
+        node.left = Val::Px(virtual_cursor.pos.x);
+        node.top = Val::Px(virtual_cursor.pos.y);
+        if *vis != Visibility::Visible {
+            *vis = Visibility::Visible;
+        }
+    }
+
+    let phys_cursor = virtual_cursor.pos * window.scale_factor();
+    let clicked = mouse.just_pressed(MouseButton::Left);
+    let mut hit_found = false;
+
+    for &entity in ui_stack.uinodes.iter().rev() {
+        let Ok((computed, global_tf, clip, view_vis, mut interaction)) =
+            buttons_q.get_mut(entity)
+        else {
+            continue;
+        };
+
+        if !view_vis.get() {
+            interaction.set_if_neq(Interaction::None);
+            continue;
+        }
+
+        if !hit_found {
+            let node_rect =
+                Rect::from_center_size(global_tf.translation().truncate(), computed.size());
+            let visible_rect = clip
+                .map(|c| node_rect.intersect(c.clip))
+                .unwrap_or(node_rect);
+            if visible_rect.contains(phys_cursor) {
+                hit_found = true;
+                let next = if clicked {
+                    Interaction::Pressed
+                } else {
+                    Interaction::Hovered
+                };
+                interaction.set_if_neq(next);
+                continue;
+            }
+        }
+
+        interaction.set_if_neq(Interaction::None);
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -531,8 +745,12 @@ pub fn gameplay_input_system(
             }
         }
         GameMode::BookReader => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let esc_close = keys.just_pressed(KeyCode::Escape);
+            #[cfg(target_arch = "wasm32")]
+            let esc_close = false;
             if keys.just_pressed(settings.keys.pause)
-                || keys.just_pressed(KeyCode::Escape)
+                || esc_close
                 || keys.just_pressed(settings.keys.interact)
                 || mouse.just_pressed(MouseButton::Right)
             {
@@ -606,16 +824,24 @@ pub fn gameplay_input_system(
             }
         }
         GameMode::ReturnSlot => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let esc_close = keys.just_pressed(KeyCode::Escape);
+            #[cfg(target_arch = "wasm32")]
+            let esc_close = false;
             if keys.just_pressed(settings.keys.pause)
-                || keys.just_pressed(KeyCode::Escape)
+                || esc_close
                 || keys.just_pressed(settings.keys.interact)
             {
                 next_mode.set(GameMode::Playing);
             }
         }
         GameMode::Journal => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let esc_close = keys.just_pressed(KeyCode::Escape);
+            #[cfg(target_arch = "wasm32")]
+            let esc_close = false;
             if keys.just_pressed(settings.keys.pause)
-                || keys.just_pressed(KeyCode::Escape)
+                || esc_close
                 || keys.just_pressed(settings.keys.journal)
             {
                 next_mode.set(GameMode::Playing);
@@ -638,7 +864,11 @@ pub fn gameplay_input_system(
                 }
                 return;
             }
-            if keys.just_pressed(settings.keys.pause) || keys.just_pressed(KeyCode::Escape) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let esc_close = keys.just_pressed(KeyCode::Escape);
+            #[cfg(target_arch = "wasm32")]
+            let esc_close = false;
+            if keys.just_pressed(settings.keys.pause) || esc_close {
                 next_mode.set(GameMode::Playing);
             }
         }
