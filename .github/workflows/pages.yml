@@ -2,8 +2,8 @@ name: Deploy WebAssembly to GitHub Pages
 
 on:
   push:
-    branches:
-      - master
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
