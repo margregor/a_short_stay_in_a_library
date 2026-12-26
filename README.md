@@ -1,69 +1,81 @@
-# A Short Stay in a Library (Rust / Bevy, fully slopped)
+# A Short Stay in a Library
 
-A native minimalist first-person 3D procedural Library of Babel exploration game built in **Rust + Bevy 0.15**, inspired by Steven L. Peck's *A Short Stay in Hell* (and Jorge Luis Borges's *The Library of Babel*).
+> **Disclaimer:** Everything in this repository — code, procedural 3D geometry, synthesized audio, workflows, and documentation — is **100% AI-written**.
 
-## Architecture & Features
+A minimalist first-person 3D Library of Babel exploration game built in **Rust + Bevy 0.15**, inspired by Steven L. Peck's *A Short Stay in Hell* and Jorge Luis Borges's *The Library of Babel*.
 
-- **Zero-Stutter Multithreaded Chunk Streaming & 3-Tier LODs**: Chunks (`4` floors × `4` galleries) build vertex-colored 3D meshes off the main thread on Bevy's `AsyncComputeTaskPool` across 3 LOD tiers (`Lod0` full 3D books, `Lod1` bookcase fronts, `Lod2` architecture silhouette) with VSync + `refresh_rate - 1` frame pacing.
-- **Massive Render Distance & Uniform Books**: Renders **52 vertical floors** (26 above, 26 below) and **520 meters** of corridors with physically identical books (differing only in content; examined books slide 4cm outward, taken/dropped books physically disappear from their shelf, and shelves reset every morning).
-- **Technically Possible Full-Babel Coordinates, Physical Boundaries & Strictly Static State**: Every floor and gallery axis spans `[0, 5 × 2^3,186,880 - 1]` (`src/coord.rs`) whose 2D space strictly exceeds all $29^{1,312,000}$ possible 410-page books. The Library is finite with a **solid bottom floor** (spanning the entire 28m chasm), a **solid top ceiling** where stairs terminate, and **monolithic North/South end walls**. No counters can ever overflow, no floor/gallery numbers are shown on the HUD, and saves use a constant-size binary format (`save.bin`).
-- **Pregenerated 410-Page Life Story**: Deterministically generates a unique 10-chapter biography formatted strictly to **410 pages × 40 lines × 80 characters = 1,312,000 characters** using only the 29-symbol Library alphabet (`a–z`, space, comma, period), placed at a full-entropy coordinate inside the Library.
-- **Pure Solitude, Real-Time Analog Clocks & Multi-Bed Dormitories**: Bright overhead daylight runs at **1:1 real-time speed** and dims into dark night (`22:00–05:30`). There is no digital clock, wing label, or bottom interact prompt on the HUD (and the FPS counter is off by default, toggleable in the pause menu). Every 5th gallery opens into a vestibule with a **Return Slot** topped by a live **3D analog wall clock**, a **walkable 180° switchback staircase**, and an enclosed **Sleeping Room** with four beds (sleeping always wakes you at **06:30** the next morning and resets the shelves).
-- **Minimal Diegetic Interaction & Centered Book Reader**: Books, beds, and Return Slots highlight cleanly when aimed at. Opening a book displays only the centered 40×80 page content and page number; click the left or right half of the page to turn pages, or press `T` (or Right Click on a shelf book) to take a volume into your satchel. All controls are rebindable from the Pause menu.
-- **Wide 28m Chasm, Normal Jumping, Aerial Steering & Fall Damage**: No bridges exist. Jump normally anywhere with `Space` (jump cleanly over the railing into the chasm), steer across the 28-meter chasm with `WASD`, dive faster with `Shift`, and open the pause menu anytime with `Esc` even mid-fall. Lethal falls kill you on impact, waking you whole at `06:30` right where you landed.
-- **Native Cursor Lock**: Closing any book (`E` / `Esc`) immediately returns seamless mouse look with zero extra click; pressing the Windows key or unfocusing immediately unlocks the cursor.
+Play in your browser via GitHub Pages: **https://margregor.github.io/a_short_stay_in_a_library/**
 
-## Run Locally
+## Premise
 
-```bash
-cargo run
-```
+When a new game begins, a deterministic 410-page biography of your life is generated — strictly **40 lines per page, 80 characters per line** (`1,312,000` characters) using only the 29-symbol Library alphabet (`a–z`, space, comma, period) — and placed somewhere on the shelves.
 
-Or for maximum performance:
+Your goal is to find that single volume and drop it into any Return Slot. Finding it legitimately is astronomically improbable, though technically possible.
+
+## Features
+
+- **Technically complete, finite Library**: Floor and gallery coordinates use a fixed-size multi-million-bit representation (`src/coord.rs`) whose total addressable space strictly exceeds all $29^{1,312,000}$ possible books. The Library is bounded by a solid bottom floor, a solid top ceiling, and North/South end walls. Game state and saves have a strictly constant size so nothing can overflow over arbitrarily long searches.
+- **Procedural streaming & LODs**: The surrounding galleries (52 vertical floors and 520 meters of corridors) stream continuously around the player using 3-tier LODs and cached geometry templates. Every book on the shelves is visually identical, differing only in its content.
+- **Real-time day/night cycle & daily reset**: Overhead lighting runs on a 1:1 real-time 24-hour clock, displayed on 3D analog wall clocks above each Return Slot. Every 5th gallery opens into a vestibule with a Return Slot, a walkable switchback staircase, and a four-bed sleeping room. Sleeping, dying from a fall, or staying awake through **06:30** briefly blacks out the screen and resets the shelves for the new day (returning examined and dropped books to their shelves).
+- **Chasm traversal & book handling**: A 28-meter chasm separates the West and East wings. Jump over the railing with `Space`, steer horizontally in mid-air with `WASD`, and tuck into a faster dive with `Shift`. Carry one book in your hands and up to six in your satchel, drop any book down a Return Slot to test it, or toss a held book into the chasm.
+- **Minimal UI & rebindable controls**: Interactable books, beds, and Return Slots highlight when aimed at, the book reader shows just the centered 40×80 page and page number, and all controls can be rebound from either the start screen or the pause menu. A spoiler section in the pause menu lets you read/export your generated life story, inspect its coordinates, or teleport one gallery away to witness the ending.
+
+## Controls
+
+All keyboard bindings can be customized on the start screen or in the pause menu.
+
+| Input | Action |
+| --- | --- |
+| `W` `A` `S` `D` / Arrow keys | Walk, climb stairs, or steer across the chasm while falling |
+| `Space` | Jump |
+| `Shift` | Run / dive faster while falling |
+| Mouse | Look around |
+| `E` / Left Click | Open book, sleep in a bed, drop held book into Return Slot (or open slot), turn pages, or drop held book into the chasm at the edge / while falling |
+| `T` / Right Click | Take shelf book into hand, stow held book to satchel (Right Click anywhere), return book while reading (`T`), or close book (Right Click) |
+| `J` | Open Memories & Satchel |
+| `Esc` (native) / `P` (web) | Open Pause Menu (also works while falling) |
+
+In the web build, `Esc` releases the browser cursor and clicking the viewport locks it again.
+
+## Running Locally
+
+### Native (Windows / Linux)
 
 ```bash
 cargo run --release
 ```
 
-Spawn directly at a physical boundary when starting a new game (`bottom`, `top`, `north`, `south`, `west`, `east`, or any combination):
+You can spawn directly at a physical boundary when starting a new game (`bottom`, `top`, `north`, `south`, `west`, `east`, or comma/hyphen combinations):
 
 ```bash
 cargo run --release -- --spawn bottom
 cargo run --release -- --spawn top
 cargo run --release -- --spawn north
-cargo run --release -- --spawn south
 cargo run --release -- --spawn bottom,north
 ```
 
-## Run in a Browser (WebAssembly)
+### WebAssembly (Browser)
 
-The prebuilt WebAssembly bundle is exported to `dist/`. Serve it locally with any static HTTP server (required for WebAssembly streaming & ES modules):
+Serve the prebuilt `dist/` folder with any static HTTP server:
 
 ```bash
 python -m http.server 8080 --directory dist
 ```
 
-Or rebuild & serve live with Trunk:
+Or rebuild and serve live with [Trunk](https://trunkrs.dev/):
 
 ```bash
 trunk serve --release
 ```
 
-Then open `http://127.0.0.1:8080` in your browser. Boundary spawn overrides also work via URL query parameter (e.g. `http://127.0.0.1:8080/?spawn=bottom` or `?spawn=top,north`). Saves & keybindings persist in browser `localStorage`, and Archive `.txt` export downloads directly to your browser.
+Then open `http://127.0.0.1:8080`. Boundary spawns also work via URL query parameters (e.g. `?spawn=bottom` or `?spawn=top,north`).
 
-## Tests
+### Tests
 
 ```bash
 cargo test
 ```
 
-## Controls (All Rebindable in Pause Menu)
+## License
 
-- **WASD / Arrows**: Walk, climb/descend stairs, or steer horizontally across the chasm while falling
-- **Shift**: Brisk walk, or tuck into a faster dive while falling
-- **Mouse**: Look around
-- **E / Left Click**: Open highlighted book, sleep in a bed, drop a held book straight into the Return Slot (or open slot if empty), turn book pages, or **drop a held book into the chasm** when standing at the edge or falling
-- **T / Right Click**: Take a shelf book into your hands, stow a held book into your satchel (Right Click anywhere), return a book while reading (`T`), or close a book while reading (Right Click)
-- **Space**: Jump normally (stand on or jump over railings into the chasm)
-- **J**: Memories & Satchel
-- **Esc**: Pause Menu (works while falling), Keybindings, FPS Counter toggle, Archive Verification & `.txt` export, Coordinate Oracle
+Released into the public domain under [The Unlicense](LICENSE).
