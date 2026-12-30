@@ -16,11 +16,9 @@ pub const MORNING_SECONDS: f32 = 6.5 * 3600.0; // 06:30 fully bright
 pub const START_MORNING_SECONDS: f32 = 8.0 * 3600.0; // 08:00
 #[cfg(not(target_arch = "wasm32"))]
 pub const SAVE_FILE_PATH: &str = "save.bin";
-#[cfg(target_arch = "wasm32")]
-const WASM_SAVE_KEY: &str = "ssil_save_v4";
 
 const SAVE_MAGIC: &[u8; 4] = b"SSIL";
-const SAVE_VERSION: u32 = 4;
+const SAVE_VERSION: u32 = 5;
 
 /// Fixed-size binary byte count on disk — strictly constant forever regardless of search duration!
 #[cfg(not(target_arch = "wasm32"))]
@@ -624,11 +622,45 @@ fn read_rle_opt_book<R: Read>(r: &mut R) -> io::Result<Option<SatchelBook>> {
 }
 
 #[cfg(target_arch = "wasm32")]
+mod idb {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = window, js_name = __ssilSaveToIdb)]
+        pub fn save_to_idb(bytes: &[u8]);
+
+        #[wasm_bindgen(js_namespace = window, js_name = __ssilDeleteIdb)]
+        pub fn delete_idb();
+    }
+
+    pub fn is_loaded() -> bool {
+        web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("__ssilIdbLoaded")).ok())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn get_cached_bytes() -> Option<Vec<u8>> {
+        let win = web_sys::window()?;
+        let val = js_sys::Reflect::get(&win, &JsValue::from_str("__ssilCachedSave")).ok()?;
+        if val.is_null() || val.is_undefined() {
+            return None;
+        }
+        let arr = js_sys::Uint8Array::new(&val);
+        let mut out = vec![0u8; arr.length() as usize];
+        arr.copy_to(&mut out);
+        Some(out)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn is_web_save_loaded() -> bool {
+    idb::is_loaded()
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn save_to_disk_async(save: SaveData) {
-    use base64::Engine;
-    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
-        return;
-    };
     let mut buf = Vec::with_capacity(2048);
     let ok = (|| -> io::Result<()> {
         buf.write_all(SAVE_MAGIC)?;
@@ -651,19 +683,13 @@ pub fn save_to_disk_async(save: SaveData) {
         Ok(())
     })();
     if ok.is_ok() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&buf);
-        let _ = storage.set_item(WASM_SAVE_KEY, &encoded);
+        idb::save_to_idb(&buf);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn load_from_disk() -> Option<SaveData> {
-    use base64::Engine;
-    let storage = web_sys::window()?.local_storage().ok()??;
-    let encoded = storage.get_item(WASM_SAVE_KEY).ok()??;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.as_bytes())
-        .ok()?;
+    let bytes = idb::get_cached_bytes()?;
     let mut r = &bytes[..];
 
     let mut magic = [0u8; 4];
@@ -695,7 +721,7 @@ pub fn load_from_disk() -> Option<SaveData> {
         *slot = read_rle_opt_book(&mut r).ok()?;
     }
 
-    // Re-derive target_address deterministically from world_seed + custom_name (keeps localStorage tiny!)
+    // Re-derive target_address deterministically from world_seed + custom_name
     let story = crate::story::generate_life_story(world_seed.as_str(), custom_name.as_str());
     let target_address = crate::babel::derive_target_address(world_seed.as_str(), &story);
 
@@ -721,7 +747,5 @@ pub fn load_from_disk() -> Option<SaveData> {
 
 #[cfg(target_arch = "wasm32")]
 pub fn delete_save_file() {
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.remove_item(WASM_SAVE_KEY);
-    }
+    idb::delete_idb();
 }

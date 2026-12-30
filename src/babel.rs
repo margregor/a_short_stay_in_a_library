@@ -33,8 +33,8 @@ pub struct SubmissionResult {
     pub verdict: String,
 }
 
-/// Derives a full-entropy 6,373,760-bit target coordinate spanning the entire 29^1,312,000
-/// Library of Babel (3,186,880 bits per axis).
+/// Derives a full-entropy 8,619,776-bit target coordinate spanning the entire 95^1,312,000
+/// Library of Babel (4,309,888 bits per axis).
 pub fn derive_target_address(world_seed: &str, life_story: &LifeStory) -> BookAddress {
     let digest = format!(
         "{}::{}::{}::{}",

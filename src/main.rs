@@ -18,10 +18,10 @@ use crate::save::{format_clock, load_from_disk, SaveData, SpawnPreset};
 use crate::settings::UserSettings;
 use crate::story::generate_life_story;
 use crate::ui::{
-    despawn_modals, gameplay_input_system, modal_button_system, rebuild_active_modal_system,
-    setup_hud, tick_return_slot_drop_system, title_typing_system, update_hud_system,
-    update_web_virtual_cursor_system, BookReaderState, JournalUiState, PauseUiState,
-    ReturnSlotState, TitleInputState, WebVirtualCursor,
+    despawn_modals, gameplay_input_system, modal_button_system, poll_web_idb_save_system,
+    rebuild_active_modal_system, setup_hud, tick_return_slot_drop_system, title_typing_system,
+    update_hud_system, update_web_virtual_cursor_system, BookReaderState, JournalUiState,
+    PauseUiState, ReturnSlotState, TitleInputState, WebVirtualCursor,
 };
 use crate::world::{
     day_night_and_time_system, frame_pacer_system, player_movement_system, raycast_hover_system,
@@ -175,6 +175,8 @@ fn main() {
             seed: generate_random_seed(),
             has_existing_save: has_existing,
             existing_summary,
+            #[cfg(target_arch = "wasm32")]
+            idb_synced: has_existing,
             listening_for: None,
             dirty: true,
         })
@@ -203,6 +205,7 @@ fn main() {
                     raycast_hover_system,
                     gameplay_input_system,
                     title_typing_system,
+                    poll_web_idb_save_system,
                     rebuild_active_modal_system,
                     update_web_virtual_cursor_system,
                     modal_button_system,
@@ -234,13 +237,15 @@ mod tests {
     use crate::world::DAILY_EXAMINED_CAP;
 
     #[test]
-    fn library_axis_covers_entire_29_to_1312000_space_with_static_size_and_exact_wrapping() {
-        // 2 axes * 49,795 limbs * 64 bits + log2(1,280 books/gallery) > 1,312,000 * log2(29)
-        let total_addressable_bits = (AXIS_LIMBS as f64) * 64.0 * 2.0 + (1280.0_f64).log2();
-        let required_babel_bits = (CHARS_PER_BOOK as f64) * (29.0_f64).log2();
+    fn library_axis_covers_entire_95_to_1312000_space_with_static_size_and_exact_wrapping() {
+        // 2 axes * 67,342 limbs * 64 bits + log2(1,280 * 25) > 1,312,000 * log2(95)
+        let total_addressable_bits =
+            (AXIS_LIMBS as f64) * 64.0 * 2.0 + (1280.0_f64 * 25.0).log2();
+        let required_babel_bits = (CHARS_PER_BOOK as f64) * (ALPHABET.len() as f64).log2();
+        assert_eq!(ALPHABET.len(), 95);
         assert!(total_addressable_bits > required_babel_bits);
 
-        // Exact carry/borrow wrapping around 0 <-> 2^3,186,880 - 1
+        // Exact carry/borrow wrapping around 0 <-> 5 * 2^4,309,888 - 1
         let mut a = LibraryAxis::zero();
         a.add_i64(-1);
         assert_eq!(a.signed_diff_from(&LibraryAxis::zero()), Some(-1));
@@ -356,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn pregenerated_life_story_is_exact_410_by_40_by_80_and_29_char_alphabet() {
+    fn pregenerated_life_story_is_exact_410_by_40_by_80_and_95_char_alphabet() {
         let story = generate_life_story("amber-corridor-1042", "Soren Lindholm");
         let check = verify_life_story(&story);
 
@@ -376,10 +381,10 @@ mod tests {
             }
         }
 
-        assert!(story.pages[0].contains("soren lindholm"));
+        assert!(story.pages[0].contains("Soren Lindholm"));
         let tail = format!("{}{}", story.pages[408], story.pages[409]);
-        assert!(tail.contains("soren lindholm"));
-        assert!(tail.contains("end of the book of life"));
+        assert!(tail.contains("Soren Lindholm"));
+        assert!(tail.contains("End of the Book of Life"));
     }
 
     #[test]
@@ -424,7 +429,8 @@ mod tests {
         let reject = engine.evaluate_submission(&origin);
         assert!(!reject.is_match);
         assert_eq!(reject.total_chars, CHARS_PER_BOOK);
-        assert!(reject.match_percent > 3.2 && reject.match_percent < 3.7);
+        // Expected random match rate for 95-char alphabet is 1/95 ≈ 1.05%
+        assert!(reject.match_percent > 0.85 && reject.match_percent < 1.25);
         assert!(reject.first_mismatch.is_some());
 
         let accept = engine.evaluate_submission(&t);

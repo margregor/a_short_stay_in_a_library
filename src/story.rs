@@ -285,21 +285,12 @@ pub struct LifeProfile {
 }
 
 #[derive(Debug, Clone)]
-pub struct MemoryAnchor {
-    pub era: String,
-    pub page_number: usize, // 1..410
-    pub title: String,
-    pub excerpt: String,
-}
-
-#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct LifeStory {
     pub seed: String,
     pub profile: LifeProfile,
-    /// Exactly 410 strings, each strictly 3,200 bytes (40 lines × 80 chars, pure 29-char ASCII).
+    /// Exactly 410 strings, each strictly 3,200 bytes (40 lines × 80 chars, 95-char printable ASCII).
     pub pages: Vec<String>,
-    pub memories: Vec<MemoryAnchor>,
     pub word_count: usize,
 }
 
@@ -323,27 +314,68 @@ struct ChapterSpec {
 }
 
 const CHAPTERS: &[ChapterSpec] = &[
-    ChapterSpec { number_word: "one", title: "before memory and the first rooms", age_start: 0, age_end: 6, target_lines: 1450 },
-    ChapterSpec { number_word: "two", title: "the long summers of chalk and bicycles", age_start: 7, age_end: 12, target_lines: 1650 },
-    ChapterSpec { number_word: "three", title: "the awkward threshold", age_start: 13, age_end: 17, target_lines: 1650 },
-    ChapterSpec { number_word: "four", title: "leaving the porch light behind", age_start: 18, age_end: 24, target_lines: 1700 },
-    ChapterSpec { number_word: "five", title: "learning the weight of ordinary days", age_start: 25, age_end: 34, target_lines: 1800 },
-    ChapterSpec { number_word: "six", title: "the middle years of noise and shelter", age_start: 35, age_end: 46, target_lines: 1800 },
-    ChapterSpec { number_word: "seven", title: "cracks in the plaster", age_start: 47, age_end: 57, target_lines: 1700 },
-    ChapterSpec { number_word: "eight", title: "the quieting of the house", age_start: 58, age_end: 67, target_lines: 1650 },
-    ChapterSpec { number_word: "nine", title: "inventory of small mercies", age_start: 68, age_end: 76, target_lines: 1550 },
-    ChapterSpec { number_word: "ten", title: "the last afternoon", age_start: 77, age_end: 82, target_lines: 1450 },
+    ChapterSpec { number_word: "One", title: "Before Memory and the First Rooms", age_start: 0, age_end: 6, target_lines: 1450 },
+    ChapterSpec { number_word: "Two", title: "The Long Summers of Chalk and Bicycles", age_start: 7, age_end: 12, target_lines: 1650 },
+    ChapterSpec { number_word: "Three", title: "The Awkward Threshold", age_start: 13, age_end: 17, target_lines: 1650 },
+    ChapterSpec { number_word: "Four", title: "Leaving the Porch Light Behind", age_start: 18, age_end: 24, target_lines: 1700 },
+    ChapterSpec { number_word: "Five", title: "Learning the Weight of Ordinary Days", age_start: 25, age_end: 34, target_lines: 1800 },
+    ChapterSpec { number_word: "Six", title: "The Middle Years of Noise and Shelter", age_start: 35, age_end: 46, target_lines: 1800 },
+    ChapterSpec { number_word: "Seven", title: "Cracks in the Plaster", age_start: 47, age_end: 57, target_lines: 1700 },
+    ChapterSpec { number_word: "Eight", title: "The Quieting of the House", age_start: 58, age_end: 67, target_lines: 1650 },
+    ChapterSpec { number_word: "Nine", title: "Inventory of Small Mercies", age_start: 68, age_end: 76, target_lines: 1550 },
+    ChapterSpec { number_word: "Ten", title: "The Last Afternoon", age_start: 77, age_end: 82, target_lines: 1450 },
 ];
+
+fn title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for ch in s.chars() {
+        if cap_next && ch.is_ascii_alphabetic() {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+            if ch == ' ' || ch == '-' {
+                cap_next = true;
+            }
+        }
+    }
+    out
+}
+
+fn capitalize_sentences(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for ch in s.chars() {
+        if cap_next && ch.is_ascii_alphabetic() {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+            if ch == '.' || ch == '!' || ch == '?' {
+                cap_next = true;
+            } else if !ch.is_ascii_whitespace() && ch != '"' && ch != '\'' && ch != '(' {
+                cap_next = false;
+            }
+        }
+    }
+    out
+}
 
 pub fn build_life_profile(seed: &str, custom_name: &str) -> LifeProfile {
     let mut rng = SeededRng::new(&format!("profile::{seed}"));
     let chosen = rng.pick_distinct(FIRST_NAMES, 10);
-    let mut first_name = chosen[0].to_string();
-    let mut last_name = (*rng.pick(SURNAMES)).to_string();
+    let mut first_name = title_case(chosen[0]);
+    let mut last_name = title_case(rng.pick(SURNAMES));
 
     if !custom_name.trim().is_empty() {
         let clean = sanitize_to_alphabet(custom_name).replace([',', '.'], "");
-        let parts: Vec<&str> = clean.split_whitespace().collect();
+        let formatted = if clean.chars().any(|c| c.is_ascii_uppercase()) {
+            clean
+        } else {
+            title_case(&clean)
+        };
+        let parts: Vec<&str> = formatted.split_whitespace().collect();
         if parts.len() >= 2 {
             first_name = parts[0].chars().take(18).collect();
             last_name = parts[1..].join(" ").chars().take(22).collect();
@@ -362,25 +394,25 @@ pub fn build_life_profile(seed: &str, custom_name: &str) -> LifeProfile {
         first_name,
         last_name,
         birth_year,
-        birth_month: (*rng.pick(MONTHS)).to_string(),
+        birth_month: title_case(rng.pick(MONTHS)),
         birth_day_ordinal: (*rng.pick(ORDINALS)).to_string(),
         death_age,
         death_year: birth_year + death_age,
-        town: town.to_string(),
+        town: title_case(town),
         region: region.to_string(),
         landmark: landmark.to_string(),
-        street: (*rng.pick(STREETS)).to_string(),
-        mother_name: chosen[1].to_string(),
+        street: title_case(rng.pick(STREETS)),
+        mother_name: title_case(chosen[1]),
         mother_job: (*rng.pick(PARENT_JOBS)).to_string(),
-        father_name: chosen[2].to_string(),
+        father_name: title_case(chosen[2]),
         father_job: (*rng.pick(PARENT_JOBS)).to_string(),
-        sibling_name: chosen[3].to_string(),
-        best_friend_name: chosen[4].to_string(),
-        partner_name: chosen[5].to_string(),
-        child_name: chosen[6].to_string(),
-        coworker_name: chosen[7].to_string(),
-        neighbor_name: chosen[8].to_string(),
-        pet_name: (*rng.pick(PET_NAMES)).to_string(),
+        sibling_name: title_case(chosen[3]),
+        best_friend_name: title_case(chosen[4]),
+        partner_name: title_case(chosen[5]),
+        child_name: title_case(chosen[6]),
+        coworker_name: title_case(chosen[7]),
+        neighbor_name: title_case(chosen[8]),
+        pet_name: title_case(rng.pick(PET_NAMES)),
         pet_kind: (*rng.pick(PET_KINDS)).to_string(),
         occupation: occ.to_string(),
         workplace: workplace.to_string(),
@@ -431,7 +463,7 @@ fn center_line_80(raw: &str) -> String {
 }
 
 fn wrap_paragraph_to_80(raw: &str) -> Vec<String> {
-    let text = sanitize_to_alphabet(raw);
+    let text = capitalize_sentences(&sanitize_to_alphabet(raw));
     if text.is_empty() {
         return Vec::new();
     }
@@ -699,62 +731,46 @@ fn build_final_lines(p: &LifeProfile) -> Vec<String> {
     ));
 
     lines.push(blank_line());
-    lines.push(center_line_80("end of the book of life"));
+    lines.push(center_line_80("End of the Book of Life"));
     lines.push(center_line_80(&p.full_name));
-    lines.push(center_line_80(&format!(
-        "{} to {}",
-        year_to_words(p.birth_year),
-        year_to_words(p.death_year)
-    )));
+    lines.push(center_line_80(&format!("{} - {}", p.birth_year, p.death_year)));
     lines
 }
 
 /// Pregenerates a complete, unique 410-page life story:
 /// - Strictly 410 pages × 40 lines × 80 chars = 1,312,000 characters
-/// - Strictly using the 29-character alphabet (a-z, space, comma, period)
+/// - Strictly using the 95-character printable ASCII keyboard alphabet (0x20..=0x7E)
 pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
     let profile = build_life_profile(seed, custom_name);
     let mut rng = SeededRng::new(&format!("lifestory::{seed}"));
 
     let mut all_lines: Vec<String> = Vec::with_capacity(TOTAL_LINES);
-    let mut memories: Vec<MemoryAnchor> = Vec::new();
 
     all_lines.push(blank_line());
-    all_lines.push(center_line_80("the true and complete life of"));
+    all_lines.push(center_line_80("The True and Complete Life of"));
     all_lines.push(center_line_80(&profile.full_name));
     all_lines.push(blank_line());
     all_lines.push(center_line_80(&format!(
-        "born {} of {}, {}, in {}",
-        profile.birth_day_ordinal,
-        profile.birth_month,
-        year_to_words(profile.birth_year),
-        profile.town
+        "Born the {} of {}, {}, in {}",
+        profile.birth_day_ordinal, profile.birth_month, profile.birth_year, profile.town
     )));
     all_lines.push(center_line_80(&format!(
-        "passed at age {}, in the year {}",
-        number_to_words(profile.death_age),
-        year_to_words(profile.death_year)
+        "Passed at Age {}, in {}",
+        profile.death_age, profile.death_year
     )));
     all_lines.push(blank_line());
 
-    let opening_para = format!(
-        "this is the true account of {}, born to {} and {} in {}, {}. every ordinary morning, every small error, every quiet mercy, and every winter afternoon between the first cry on {} and the final silence is recorded within these four hundred and ten pages.",
+    let opening_para = capitalize_sentences(&format!(
+        "This is the true account of {}, born to {} and {} in {}, {}. Every ordinary morning, every small error, every quiet mercy, and every winter afternoon between the first cry on {} and the final silence is recorded within these 410 pages.",
         profile.full_name,
         profile.mother_name,
         profile.father_name,
         profile.town,
         profile.region,
         profile.street
-    );
+    ));
     all_lines.extend(wrap_paragraph_to_80(&opening_para));
     all_lines.push(blank_line());
-
-    memories.push(MemoryAnchor {
-        era: "Page 1 - Title & Birth".to_string(),
-        page_number: 1,
-        title: format!("Birth in {}", profile.town),
-        excerpt: opening_para.chars().take(210).collect(),
-    });
 
     let final_lines = build_final_lines(&profile);
     let body_line_budget = TOTAL_LINES - final_lines.len();
@@ -778,13 +794,11 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
 
         if all_lines.len() + 6 < chapter_end {
             all_lines.push(blank_line());
-            all_lines.push(center_line_80(&format!("chapter {}", ch.number_word)));
+            all_lines.push(center_line_80(&format!("Chapter {}", ch.number_word)));
             all_lines.push(center_line_80(ch.title));
             all_lines.push(blank_line());
         }
 
-        let mem_line_target = chapter_start + (chapter_target * 35) / 100;
-        let mut captured_mem = false;
         let age_span = (ch.age_end.saturating_sub(ch.age_start) + 1).max(1);
         let mut local_ep = 0usize;
 
@@ -796,16 +810,6 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
             let rem = chapter_end - all_lines.len();
 
             if wrapped.len() + 1 <= rem {
-                if !captured_mem && all_lines.len() >= mem_line_target {
-                    captured_mem = true;
-                    let page_num = ((all_lines.len() / LINES_PER_PAGE) + 1).min(PAGES_PER_BOOK);
-                    memories.push(MemoryAnchor {
-                        era: format!("Chapter {} - {}", c_idx + 1, ch.title),
-                        page_number: page_num,
-                        title: format!("Age {age} ({})", profile.birth_year + age),
-                        excerpt: sanitize_to_alphabet(&para).chars().take(210).collect(),
-                    });
-                }
                 all_lines.extend(wrapped);
                 all_lines.push(blank_line());
             } else if wrapped.len() <= rem {
@@ -830,17 +834,6 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
             }
         }
     }
-
-    let final_page_start = ((all_lines.len() / LINES_PER_PAGE) + 1).min(PAGES_PER_BOOK);
-    memories.push(MemoryAnchor {
-        era: format!("Page {final_page_start} - The Last Afternoon"),
-        page_number: final_page_start,
-        title: format!("The Final Breath ({})", profile.death_year),
-        excerpt: sanitize_to_alphabet(&final_lines[..final_lines.len().min(4)].join(" "))
-            .chars()
-            .take(210)
-            .collect(),
-    });
 
     for line in final_lines {
         if all_lines.len() < TOTAL_LINES {
@@ -874,7 +867,6 @@ pub fn generate_life_story(seed: &str, custom_name: &str) -> LifeStory {
         seed: seed.to_string(),
         profile,
         pages,
-        memories,
         word_count,
     }
 }

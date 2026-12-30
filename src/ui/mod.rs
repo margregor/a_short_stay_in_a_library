@@ -37,6 +37,8 @@ pub struct TitleInputState {
     pub seed: String,
     pub has_existing_save: bool,
     pub existing_summary: String,
+    #[cfg(target_arch = "wasm32")]
+    pub idb_synced: bool,
     pub listening_for: Option<ControlAction>,
     pub dirty: bool,
 }
@@ -61,20 +63,24 @@ pub struct ReturnSlotState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JournalTab {
     #[default]
-    Memories,
+    LifeStory,
     Satchel,
 }
 
 #[derive(Resource, Default)]
 pub struct JournalUiState {
     pub tab: JournalTab,
+    pub story_page: usize,
+    pub popup: Option<(String, String)>,
     pub dirty: bool,
 }
 
 #[derive(Resource, Default)]
 pub struct PauseUiState {
+    #[cfg(debug_assertions)]
     pub show_coords: bool,
     pub listening_for: Option<ControlAction>,
+    pub popup: Option<(String, String)>,
     pub dirty: bool,
 }
 
@@ -119,6 +125,8 @@ pub enum UiAction {
     StowHand,
     DropHand,
     JournalTab(JournalTab),
+    JournalStoryPageDelta(i32),
+    JournalStoryPageSet(usize),
     DropSatchel(usize),
     ToggleMute,
     ToggleShowFps,
@@ -126,8 +134,11 @@ pub enum UiAction {
     StartRebind(ControlAction),
     ResetControls,
     OpenArchive,
+    #[cfg(debug_assertions)]
     ToggleRevealCoords,
+    #[cfg(debug_assertions)]
     TeleportNearTarget,
+    DismissPopup,
     SaveNow,
     ResetToTitle,
     AscensionContinue,
@@ -577,8 +588,12 @@ pub fn gameplay_input_system(
             }
             // Menu is always accessible, including while falling or after unlocking the browser cursor!
             if keys.just_pressed(settings.keys.pause) {
-                pause_state.show_coords = false;
+                #[cfg(debug_assertions)]
+                {
+                    pause_state.show_coords = false;
+                }
                 pause_state.listening_for = None;
+                pause_state.popup = None;
                 pause_state.dirty = true;
                 next_mode.set(GameMode::Pause);
                 return;
@@ -623,6 +638,7 @@ pub fn gameplay_input_system(
             }
 
             if keys.just_pressed(settings.keys.journal) {
+                journal_state.popup = None;
                 journal_state.dirty = true;
                 next_mode.set(GameMode::Journal);
                 return;
@@ -836,6 +852,16 @@ pub fn gameplay_input_system(
             }
         }
         GameMode::Journal => {
+            if journal_state.popup.is_some() {
+                if keys.just_pressed(KeyCode::Enter)
+                    || keys.just_pressed(KeyCode::Space)
+                    || keys.just_pressed(settings.keys.pause)
+                {
+                    journal_state.popup = None;
+                    journal_state.dirty = true;
+                }
+                return;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let esc_close = keys.just_pressed(KeyCode::Escape);
             #[cfg(target_arch = "wasm32")]
@@ -845,9 +871,56 @@ pub fn gameplay_input_system(
                 || keys.just_pressed(settings.keys.journal)
             {
                 next_mode.set(GameMode::Playing);
+                return;
+            }
+            if journal_state.tab == JournalTab::LifeStory {
+                let delta = if keys.just_pressed(KeyCode::ArrowRight)
+                    || keys.just_pressed(settings.keys.move_right)
+                {
+                    1
+                } else if keys.just_pressed(KeyCode::ArrowLeft)
+                    || keys.just_pressed(settings.keys.move_left)
+                {
+                    -1
+                } else if keys.just_pressed(KeyCode::PageDown) {
+                    10
+                } else if keys.just_pressed(KeyCode::PageUp) {
+                    -10
+                } else {
+                    0
+                };
+                if delta != 0 {
+                    let next_p = (journal_state.story_page as i32 + delta)
+                        .clamp(0, (PAGES_PER_BOOK - 1) as i32) as usize;
+                    if next_p != journal_state.story_page {
+                        journal_state.story_page = next_p;
+                        journal_state.dirty = true;
+                        audio.play(&mut commands, &audio.page_turn);
+                    }
+                } else if keys.just_pressed(KeyCode::Home) && journal_state.story_page != 0 {
+                    journal_state.story_page = 0;
+                    journal_state.dirty = true;
+                    audio.play(&mut commands, &audio.page_turn);
+                } else if keys.just_pressed(KeyCode::End)
+                    && journal_state.story_page != PAGES_PER_BOOK - 1
+                {
+                    journal_state.story_page = PAGES_PER_BOOK - 1;
+                    journal_state.dirty = true;
+                    audio.play(&mut commands, &audio.page_turn);
+                }
             }
         }
         GameMode::Pause => {
+            if pause_state.popup.is_some() {
+                if keys.just_pressed(KeyCode::Enter)
+                    || keys.just_pressed(KeyCode::Space)
+                    || keys.just_pressed(settings.keys.pause)
+                {
+                    pause_state.popup = None;
+                    pause_state.dirty = true;
+                }
+                return;
+            }
             if let Some(action) = pause_state.listening_for {
                 for &(k, _) in BINDABLE_KEYS {
                     if keys.just_pressed(k) {
@@ -996,7 +1069,9 @@ pub fn title_typing_system(
             }
             bevy::input::keyboard::Key::Character(s) => {
                 for ch in s.chars() {
-                    if ch.is_ascii_alphabetic() && title_state.custom_name.len() < 32 {
+                    if (ch.is_ascii_alphanumeric() || ch == '-' || ch == '\'')
+                        && title_state.custom_name.len() < 32
+                    {
                         title_state.custom_name.push(ch);
                         title_state.dirty = true;
                     }
@@ -1010,6 +1085,34 @@ pub fn title_typing_system(
 pub fn despawn_modals(mut commands: Commands, q: Query<Entity, With<ModalRoot>>) {
     for e in q.iter() {
         commands.entity(e).despawn_recursive();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn poll_web_idb_save_system() {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn poll_web_idb_save_system(
+    mode: Res<State<GameMode>>,
+    mut title_state: ResMut<TitleInputState>,
+) {
+    if title_state.idb_synced || *mode.get() != GameMode::Title {
+        return;
+    }
+    if !crate::save::is_web_save_loaded() {
+        return;
+    }
+    title_state.idb_synced = true;
+    if !title_state.has_existing_save {
+        if let Some(saved) = load_from_disk() {
+            title_state.has_existing_save = true;
+            title_state.existing_summary = format!(
+                "{} | {}",
+                saved.custom_name.as_str(),
+                crate::save::format_clock(saved.time_of_day_seconds)
+            );
+            title_state.dirty = true;
+        }
     }
 }
 
@@ -1184,8 +1287,25 @@ pub fn modal_button_system(
                         p.last_name.replace(' ', "_")
                     );
                     let raw = export_life_story_text(&session.engine.life_story, false);
-                    if write_or_download_text(&filename, &raw) {
-                        session.toast_message = Some((format!("Exported {filename}"), 4.0));
+                    let popup = match write_or_download_text(&filename, &raw) {
+                        Ok(location) => ("Life Story Exported".to_string(), location),
+                        Err(err) => ("Export Failed".to_string(), err),
+                    };
+                    if *mode.get() == GameMode::Journal {
+                        journal_state.popup = Some(popup);
+                        journal_state.dirty = true;
+                    } else {
+                        pause_state.popup = Some(popup);
+                        pause_state.dirty = true;
+                    }
+                }
+                UiAction::DismissPopup => {
+                    if *mode.get() == GameMode::Journal {
+                        journal_state.popup = None;
+                        journal_state.dirty = true;
+                    } else {
+                        pause_state.popup = None;
+                        pause_state.dirty = true;
                     }
                 }
                 UiAction::CloseToPlay => {
@@ -1277,6 +1397,23 @@ pub fn modal_button_system(
                     journal_state.tab = tab;
                     journal_state.dirty = true;
                 }
+                UiAction::JournalStoryPageDelta(d) => {
+                    let next_p = (journal_state.story_page as i32 + d)
+                        .clamp(0, (PAGES_PER_BOOK - 1) as i32) as usize;
+                    if next_p != journal_state.story_page {
+                        journal_state.story_page = next_p;
+                        journal_state.dirty = true;
+                        audio.play(&mut commands, &audio.page_turn);
+                    }
+                }
+                UiAction::JournalStoryPageSet(p) => {
+                    let next_p = p.min(PAGES_PER_BOOK - 1);
+                    if next_p != journal_state.story_page {
+                        journal_state.story_page = next_p;
+                        journal_state.dirty = true;
+                        audio.play(&mut commands, &audio.page_turn);
+                    }
+                }
                 UiAction::DropSatchel(idx) => {
                     if let Some(item) = session.save.satchel.get(idx).and_then(|s| s.clone()) {
                         daily_examined.set_missing_addr(&item.address, true);
@@ -1320,14 +1457,20 @@ pub fn modal_button_system(
                 UiAction::OpenArchive => {
                     reader_state.archive_mode = true;
                     reader_state.address = None;
-                    reader_state.current_page = 0;
+                    reader_state.current_page = if *mode.get() == GameMode::Journal {
+                        journal_state.story_page
+                    } else {
+                        0
+                    };
                     reader_state.dirty = true;
                     next_mode.set(GameMode::BookReader);
                 }
+                #[cfg(debug_assertions)]
                 UiAction::ToggleRevealCoords => {
                     pause_state.show_coords = !pause_state.show_coords;
                     pause_state.dirty = true;
                 }
+                #[cfg(debug_assertions)]
                 UiAction::TeleportNearTarget => {
                     let t = session.engine.target_address.clone();
                     let arrival_gal = t
@@ -1386,42 +1529,107 @@ pub fn modal_button_system(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_or_download_text(filename: &str, content: &str) -> bool {
-    fs::write(filename, content).is_ok()
+fn write_or_download_text(filename: &str, content: &str) -> Result<String, String> {
+    let full_path = std::env::current_dir()
+        .map(|d| d.join(filename))
+        .unwrap_or_else(|_| std::path::PathBuf::from(filename));
+    fs::write(&full_path, content)
+        .map(|_| format!("Saved to:\n{}", full_path.display()))
+        .map_err(|e| format!("Could not write {}:\n{e}", full_path.display()))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn write_or_download_text(filename: &str, content: &str) -> bool {
+fn write_or_download_text(filename: &str, content: &str) -> Result<String, String> {
     use wasm_bindgen::JsCast;
     let Some(window) = web_sys::window() else {
-        return false;
+        return Err("Browser window unavailable.".to_string());
     };
     let Some(document) = window.document() else {
-        return false;
+        return Err("Browser document unavailable.".to_string());
     };
     let parts = js_sys::Array::new();
     parts.push(&wasm_bindgen::JsValue::from_str(content));
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type("text/plain;charset=utf-8");
     let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag) else {
-        return false;
+        return Err("Failed to prepare download blob.".to_string());
     };
     let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
-        return false;
+        return Err("Failed to create download URL.".to_string());
     };
     let Ok(el) = document.create_element("a") else {
         let _ = web_sys::Url::revoke_object_url(&url);
-        return false;
+        return Err("Failed to trigger download.".to_string());
     };
     let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() else {
         let _ = web_sys::Url::revoke_object_url(&url);
-        return false;
+        return Err("Failed to trigger download.".to_string());
     };
     a.set_href(&url);
     a.set_download(filename);
     a.click();
     let _ = web_sys::Url::revoke_object_url(&url);
-    true
+    Ok(format!(
+        "Downloaded file:\n{filename}\n(Check your browser's Downloads folder.)"
+    ))
+}
+
+fn spawn_popup_overlay(backdrop: &mut ChildBuilder, title: &str, body: &str) {
+    backdrop
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.015, 0.01, 0.008, 0.72)),
+        ))
+        .with_children(|scrim| {
+            scrim
+                .spawn((
+                    Node {
+                        width: Val::Px(560.0),
+                        max_width: Val::Percent(92.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(12.0),
+                        padding: UiRect::all(Val::Px(22.0)),
+                        border: UiRect::all(Val::Px(2.0)),
+                        ..default()
+                    },
+                    BackgroundColor(COL_PANEL_BG),
+                    BorderColor(COL_BRASS),
+                ))
+                .with_children(|card| {
+                    card.spawn((
+                        Text::new(title),
+                        TextFont {
+                            font_size: 18.0,
+                            ..default()
+                        },
+                        TextColor(COL_BRASS),
+                    ));
+                    card.spawn((
+                        Text::new(body),
+                        TextFont {
+                            font_size: 12.5,
+                            ..default()
+                        },
+                        TextColor(COL_INK_LIGHT),
+                    ));
+                    card.spawn(Node {
+                        justify_content: JustifyContent::FlexEnd,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        spawn_btn(row, "OK", UiAction::DismissPopup, 12.5);
+                    });
+                });
+        });
 }
 
 fn button_base_color(action: &UiAction) -> Color {
@@ -1430,12 +1638,15 @@ fn button_base_color(action: &UiAction) -> Color {
         | UiAction::ResumeSave
         | UiAction::CloseToPlay
         | UiAction::SubmitSatchel(_)
-        | UiAction::TeleportNearTarget
+        | UiAction::DismissPopup
         | UiAction::AscensionNewLife => COL_BTN_PRIMARY,
+        #[cfg(debug_assertions)]
+        UiAction::TeleportNearTarget => COL_BTN_PRIMARY,
         UiAction::ResetToTitle
-        | UiAction::ToggleRevealCoords
         | UiAction::DropSatchel(_)
         | UiAction::DropHand => COL_BTN_DANGER,
+        #[cfg(debug_assertions)]
+        UiAction::ToggleRevealCoords => COL_BTN_DANGER,
         UiAction::BookPageDelta(_) => Color::NONE,
         _ => COL_BTN,
     }
@@ -2025,12 +2236,12 @@ fn spawn_journal_modal(
             backdrop
                 .spawn((
                     Node {
-                        width: Val::Px(780.0),
-                        max_width: Val::Percent(94.0),
-                        max_height: Val::Percent(90.0),
+                        width: Val::Px(820.0),
+                        max_width: Val::Percent(96.0),
+                        max_height: Val::Percent(95.0),
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(12.0),
-                        padding: UiRect::all(Val::Px(22.0)),
+                        row_gap: Val::Px(10.0),
+                        padding: UiRect::all(Val::Px(18.0)),
                         border: UiRect::all(Val::Px(1.0)),
                         overflow: Overflow::clip_y(),
                         ..default()
@@ -2047,9 +2258,9 @@ fn spawn_journal_modal(
                         })
                         .with_children(|h| {
                             h.spawn((
-                                Text::new("Memories & Satchel"),
+                                Text::new("Life Story & Satchel"),
                                 TextFont {
-                                    font_size: 22.0,
+                                    font_size: 20.0,
                                     ..default()
                                 },
                                 TextColor(COL_BRASS),
@@ -2074,8 +2285,8 @@ fn spawn_journal_modal(
                         .with_children(|tabs| {
                             spawn_btn(
                                 tabs,
-                                "Memories",
-                                UiAction::JournalTab(JournalTab::Memories),
+                                "Life Story (410 Pages)",
+                                UiAction::JournalTab(JournalTab::LifeStory),
                                 12.0,
                             );
                             spawn_btn(
@@ -2091,66 +2302,124 @@ fn spawn_journal_modal(
                         });
 
                     match state.tab {
-                        JournalTab::Memories => {
-                            let p = &session.engine.life_story.profile;
-                            panel
-                                .spawn((
-                                    Node {
-                                        padding: UiRect::all(Val::Px(12.0)),
-                                        border: UiRect::all(Val::Px(1.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(COL_CARD_BG),
-                                    BorderColor(COL_BRASS),
-                                ))
-                                .with_children(|c| {
-                                    c.spawn((
-                                        Text::new(format!(
-                                            "Who You Were: {} ({}-{}, age {}) | {}\nOccupation: {} | Parents: {} & {} | Partner: {} | Child: {}",
-                                            p.full_name,
-                                            p.birth_year,
-                                            p.death_year,
-                                            p.death_age,
-                                            p.town,
-                                            p.occupation,
-                                            p.mother_name,
-                                            p.father_name,
-                                            p.partner_name,
-                                            p.child_name
-                                        )),
-                                        TextFont {
-                                            font_size: 12.0,
-                                            ..default()
-                                        },
-                                        TextColor(COL_INK_LIGHT),
-                                    ));
-                                });
+                        JournalTab::LifeStory => {
+                            let page_idx = state.story_page.min(PAGES_PER_BOOK - 1);
+                            let lines = split_page_lines(&session.engine.life_story.pages[page_idx]);
+                            let mut formatted = String::with_capacity(3400);
+                            for (idx, line) in lines.iter().enumerate() {
+                                formatted.push_str(line);
+                                if idx + 1 < LINES_PER_PAGE {
+                                    formatted.push('\n');
+                                }
+                            }
 
-                            for m in session.engine.life_story.memories.iter().take(6) {
-                                panel
-                                    .spawn((
-                                        Node {
-                                            padding: UiRect::all(Val::Px(10.0)),
-                                            border: UiRect::all(Val::Px(1.0)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(COL_CARD_BG),
-                                        BorderColor(COL_BORDER),
-                                    ))
-                                    .with_children(|c| {
-                                        c.spawn((
+                            panel
+                                .spawn(Node {
+                                    flex_direction: FlexDirection::Row,
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    align_items: AlignItems::Center,
+                                    flex_wrap: FlexWrap::Wrap,
+                                    column_gap: Val::Px(6.0),
+                                    row_gap: Val::Px(6.0),
+                                    ..default()
+                                })
+                                .with_children(|nav| {
+                                    nav.spawn(Node {
+                                        column_gap: Val::Px(5.0),
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    })
+                                    .with_children(|pg| {
+                                        spawn_btn(pg, "|<", UiAction::JournalStoryPageSet(0), 11.0);
+                                        spawn_btn(
+                                            pg,
+                                            "-10",
+                                            UiAction::JournalStoryPageDelta(-10),
+                                            11.0,
+                                        );
+                                        spawn_btn(
+                                            pg,
+                                            "Prev",
+                                            UiAction::JournalStoryPageDelta(-1),
+                                            11.0,
+                                        );
+                                        pg.spawn((
                                             Text::new(format!(
-                                                "{} ({} | near Page {})\n\"{}...\"",
-                                                m.title, m.era, m.page_number, m.excerpt
+                                                "Page {} / {}",
+                                                page_idx + 1,
+                                                PAGES_PER_BOOK
                                             )),
                                             TextFont {
                                                 font_size: 11.5,
                                                 ..default()
                                             },
-                                            TextColor(COL_INK_MUTED),
+                                            TextColor(COL_BRASS),
+                                            Node {
+                                                margin: UiRect::axes(Val::Px(6.0), Val::Px(0.0)),
+                                                ..default()
+                                            },
                                         ));
+                                        spawn_btn(
+                                            pg,
+                                            "Next",
+                                            UiAction::JournalStoryPageDelta(1),
+                                            11.0,
+                                        );
+                                        spawn_btn(
+                                            pg,
+                                            "+10",
+                                            UiAction::JournalStoryPageDelta(10),
+                                            11.0,
+                                        );
+                                        spawn_btn(
+                                            pg,
+                                            ">|",
+                                            UiAction::JournalStoryPageSet(PAGES_PER_BOOK - 1),
+                                            11.0,
+                                        );
                                     });
-                            }
+
+                                    nav.spawn(Node {
+                                        column_gap: Val::Px(6.0),
+                                        ..default()
+                                    })
+                                    .with_children(|acts| {
+                                        spawn_btn(
+                                            acts,
+                                            "Full-Screen Reader",
+                                            UiAction::OpenArchive,
+                                            11.0,
+                                        );
+                                        spawn_btn(
+                                            acts,
+                                            "Export .txt",
+                                            UiAction::ExportArchiveTxt,
+                                            11.0,
+                                        );
+                                    });
+                                });
+
+                            panel
+                                .spawn((
+                                    Node {
+                                        align_self: AlignSelf::Center,
+                                        padding: UiRect::axes(Val::Px(18.0), Val::Px(12.0)),
+                                        border: UiRect::all(Val::Px(1.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(COL_PAPER_BG),
+                                    BorderColor(Color::srgb(0.75, 0.66, 0.50)),
+                                ))
+                                .with_children(|sheet| {
+                                    sheet.spawn((
+                                        Text::new(formatted),
+                                        TextFont {
+                                            font_size: 11.0,
+                                            ..default()
+                                        },
+                                        TextColor(COL_PAPER_INK),
+                                    ));
+                                });
                         }
                         JournalTab::Satchel => {
                             if let Some(held) = &session.save.in_hand {
@@ -2255,6 +2524,10 @@ fn spawn_journal_modal(
                         }
                     }
                 });
+
+            if let Some((ref title, ref body)) = state.popup {
+                spawn_popup_overlay(backdrop, title, body);
+            }
         });
 }
 
@@ -2369,6 +2642,21 @@ fn spawn_pause_modal(
                     // Rebindable Controls panel - shared with the start screen
                     spawn_controls_panel(panel, settings, state.listening_for);
 
+                    #[cfg(debug_assertions)]
+                    let (archive_bg, archive_border, archive_title, archive_title_col) = (
+                        Color::srgba(0.18, 0.09, 0.07, 0.88),
+                        Color::srgba(0.78, 0.36, 0.28, 0.65),
+                        "Life Story Archive & Coordinate Oracle (Debug)",
+                        Color::srgb(0.95, 0.70, 0.64),
+                    );
+                    #[cfg(not(debug_assertions))]
+                    let (archive_bg, archive_border, archive_title, archive_title_col) = (
+                        COL_CARD_BG,
+                        COL_BORDER,
+                        "Life Story Archive",
+                        COL_BRASS,
+                    );
+
                     panel
                         .spawn((
                             Node {
@@ -2378,17 +2666,17 @@ fn spawn_pause_modal(
                                 border: UiRect::all(Val::Px(1.0)),
                                 ..default()
                             },
-                            BackgroundColor(Color::srgba(0.18, 0.09, 0.07, 0.88)),
-                            BorderColor(Color::srgba(0.78, 0.36, 0.28, 0.65)),
+                            BackgroundColor(archive_bg),
+                            BorderColor(archive_border),
                         ))
                         .with_children(|sp| {
                             sp.spawn((
-                                Text::new("Archive Verification & Coordinate Oracle (Spoilers)"),
+                                Text::new(archive_title),
                                 TextFont {
                                     font_size: 13.0,
                                     ..default()
                                 },
-                                TextColor(Color::srgb(0.95, 0.70, 0.64)),
+                                TextColor(archive_title_col),
                             ));
                             sp.spawn(Node {
                                 column_gap: Val::Px(8.0),
@@ -2409,6 +2697,7 @@ fn spawn_pause_modal(
                                     UiAction::ExportArchiveTxt,
                                     11.5,
                                 );
+                                #[cfg(debug_assertions)]
                                 spawn_btn(
                                     btns,
                                     if state.show_coords {
@@ -2421,6 +2710,7 @@ fn spawn_pause_modal(
                                 );
                             });
 
+                            #[cfg(debug_assertions)]
                             if state.show_coords {
                                 sp.spawn((
                                     Text::new(session.engine.target_address.format_oracle_preview()),
@@ -2449,6 +2739,10 @@ fn spawn_pause_modal(
                             spawn_btn(foot, "Return to the Library", UiAction::CloseToPlay, 11.5);
                         });
                 });
+
+            if let Some((ref title, ref body)) = state.popup {
+                spawn_popup_overlay(backdrop, title, body);
+            }
         });
 }
 

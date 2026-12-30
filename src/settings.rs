@@ -50,7 +50,7 @@ impl ControlAction {
             ControlAction::SprintDive => "Run / Dive",
             ControlAction::Interact => "Interact / Open / Close",
             ControlAction::TakeBook => "Take / Return Book",
-            ControlAction::Journal => "Memories & Satchel",
+            ControlAction::Journal => "Life Story & Satchel",
             ControlAction::Pause => "Pause Menu",
         }
     }

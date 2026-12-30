@@ -60,6 +60,86 @@
   </div>
   <canvas id="bevy-canvas"></canvas>
   <script>
+    // IndexedDB save storage bridge (avoids 5 MB localStorage quota for 95-char full-Babel saves)
+    (function () {
+      const DB_NAME = "ssil_db";
+      const STORE_NAME = "saves";
+      const SAVE_KEY = "save_v5";
+      window.__ssilIdbLoaded = false;
+      window.__ssilDirty = false;
+      window.__ssilCachedSave = null;
+      let dbPromise = null;
+
+      function openDb() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve) => {
+          try {
+            const req = indexedDB.open(DB_NAME, 1);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(STORE_NAME)) {
+                db.createObjectStore(STORE_NAME);
+              }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
+        return dbPromise;
+      }
+
+      openDb().then((db) => {
+        if (!db) {
+          window.__ssilIdbLoaded = true;
+          return;
+        }
+        try {
+          const tx = db.transaction(STORE_NAME, "readonly");
+          const req = tx.objectStore(STORE_NAME).get(SAVE_KEY);
+          req.onsuccess = () => {
+            if (!window.__ssilDirty && req.result instanceof Uint8Array) {
+              window.__ssilCachedSave = req.result;
+            }
+            window.__ssilIdbLoaded = true;
+          };
+          req.onerror = () => {
+            window.__ssilIdbLoaded = true;
+          };
+        } catch (_) {
+          window.__ssilIdbLoaded = true;
+        }
+      });
+
+      window.__ssilSaveToIdb = function (bytes) {
+        const copy = new Uint8Array(bytes);
+        window.__ssilDirty = true;
+        window.__ssilCachedSave = copy;
+        window.__ssilIdbLoaded = true;
+        openDb().then((db) => {
+          if (!db) return;
+          try {
+            const tx = db.transaction(STORE_NAME, "readwrite");
+            tx.objectStore(STORE_NAME).put(copy, SAVE_KEY);
+          } catch (_) {}
+        });
+      };
+
+      window.__ssilDeleteIdb = function () {
+        window.__ssilDirty = true;
+        window.__ssilCachedSave = null;
+        window.__ssilIdbLoaded = true;
+        openDb().then((db) => {
+          if (!db) return;
+          try {
+            const tx = db.transaction(STORE_NAME, "readwrite");
+            tx.objectStore(STORE_NAME).delete(SAVE_KEY);
+          } catch (_) {}
+        });
+      };
+    })();
+
     // Hide the loading overlay once Bevy resizes and draws to the canvas
     const canvas = document.getElementById("bevy-canvas");
     const loading = document.getElementById("loading");

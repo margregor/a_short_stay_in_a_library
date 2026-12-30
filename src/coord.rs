@@ -2,13 +2,13 @@ use crate::prng::SeededRng;
 use std::io::{self, Read, Write};
 
 /// Number of 64-bit limbs per axis, plus a top base-5 digit (`0..4`), giving modulus
-/// M = 5 × 2^3,186,880 per axis.
-/// - Strictly exceeds the entire Library of Babel:
-///   1,280 × (5 × 2^3,186,880)^2 = 32,000 × 2^6,373,760 > 29^1,312,000 (≈ 2^6,373,669.4).
+/// M = 5 × 2^4,309,888 per axis.
+/// - Strictly exceeds the entire 95-character Library of Babel:
+///   1,280 × (5 × 2^4,309,888)^2 = 32,000 × 2^8,619,776 > 95^1,312,000 (≈ 2^8,619,650.6).
 /// - Exactly divisible by BOTH 5 (seamless kiosk spacing across 0 <-> M-1 wrap)
-///   AND 2^64 / CHUNK_SIZE=4 (seamless chunk indexing across wrap).
-/// - Fixed static size: 398,361 bytes (~389 KB) per axis — never grows, never overflows.
-pub const AXIS_LIMBS: usize = 49_795;
+///   AND 2^64 / CHUNK_SIZE=4 / MACRO_FLOORS=16 (seamless chunk indexing across wrap).
+/// - Fixed static size: 538,737 bytes (~526 KB) per axis — never grows, never overflows.
+pub const AXIS_LIMBS: usize = 67_342;
 #[cfg(not(target_arch = "wasm32"))]
 pub const AXIS_BYTE_LEN: usize = AXIS_LIMBS * 8 + 1;
 
@@ -149,6 +149,7 @@ impl LibraryAxis {
         delta
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub fn checked_with_offset(&self, delta: i64) -> Option<Self> {
         if !self.is_valid_offset(delta) {
             return None;

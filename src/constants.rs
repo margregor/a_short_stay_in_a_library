@@ -6,10 +6,11 @@ pub const CHARS_PER_LINE: usize = 80;
 pub const CHARS_PER_PAGE: usize = LINES_PER_PAGE * CHARS_PER_LINE; // 3,200
 pub const CHARS_PER_BOOK: usize = PAGES_PER_BOOK * CHARS_PER_PAGE; // 1,312,000
 
-/// Exact 29-character orthographic alphabet of the Library:
-/// 26 lowercase English letters + space + comma + period.
-pub const ALPHABET: &[u8; 29] = b"abcdefghijklmnopqrstuvwxyz ,.";
-pub const ALPHABET_SIZE: usize = 29;
+/// Complete 95-character printable ASCII keyboard alphabet (0x20 space through 0x7E '~'):
+/// space, digits, uppercase & lowercase English letters, and all standard keyboard punctuation.
+pub const ALPHABET: &[u8; 95] =
+    b" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+pub const ALPHABET_SIZE: usize = 95;
 
 pub const BOOKCASES_PER_GALLERY: usize = 4;
 pub const SHELVES_PER_BOOKCASE: usize = 5;
@@ -120,7 +121,8 @@ impl BookAddress {
         )
     }
 
-    /// Spoiler/debug coordinate preview showing the true 3.18M-bit address scale.
+    /// Spoiler/debug coordinate preview showing the true ~4.31M-bit address scale.
+    #[cfg(debug_assertions)]
     pub fn format_oracle_preview(&self) -> String {
         format!(
             "Floor:   {}\nGallery: {}\nSlot:    {} Wing, Bookcase {}, Shelf {}, Volume {}",
@@ -136,11 +138,12 @@ impl BookAddress {
 
 pub fn sanitize_to_alphabet(input: &str) -> String {
     let mut raw = String::with_capacity(input.len());
-    for ch in input.to_lowercase().chars() {
+    for ch in input.chars() {
         match ch {
-            'a'..='z' | ' ' | ',' | '.' => raw.push(ch),
-            ';' | ':' | '-' | '\u{2014}' => raw.push(','),
-            '!' | '?' => raw.push('.'),
+            ' '..='~' => raw.push(ch),
+            '\u{2018}' | '\u{2019}' => raw.push('\''),
+            '\u{201C}' | '\u{201D}' => raw.push('"'),
+            '\u{2013}' | '\u{2014}' => raw.push('-'),
             '\n' | '\r' | '\t' => raw.push(' '),
             _ => {}
         }
