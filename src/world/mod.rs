@@ -15,7 +15,8 @@ use crate::save::{
 use crate::settings::UserSettings;
 use crate::world::chunk_mesh::{
     build_chunk_data, BuiltChunkData, ChunkBounds, ChunkLod, LocalExaminedBook, CHUNK_FLOORS,
-    CHUNK_GALLERIES, CHUNK_RADIUS_Y, CHUNK_RADIUS_Z, UNIFORM_BOOK_COLOR,
+    CHUNK_GALLERIES, MACRO_FLOORS, MACRO_GALLERIES, MACRO_RADIUS_Y, MACRO_RADIUS_Z,
+    UNIFORM_BOOK_COLOR,
 };
 use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
@@ -566,8 +567,8 @@ pub struct TemplateKey {
 impl TemplateKey {
     fn canonical(gallery_base_mod5: u8, lod: ChunkLod, bounds: ChunkBounds) -> Self {
         Self {
-            // Lod2 does not depend on gallery mod 5, so all 5 share 1 single GPU mesh!
-            gallery_base_mod5: if lod == ChunkLod::Lod2 {
+            // MacroLod2 does not depend on gallery mod 5, so all share 1 single GPU mesh!
+            gallery_base_mod5: if lod == ChunkLod::MacroLod2 {
                 0
             } else {
                 gallery_base_mod5
@@ -590,6 +591,7 @@ pub enum SlotVisual {
 }
 
 pub struct ChunkGridSlot {
+    pub is_macro: bool,
     pub df: i64,
     pub dg: i64,
     pub root: Entity,
@@ -715,33 +717,34 @@ pub fn setup_world_scene(
     placeholder.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 3]);
     placeholder.insert_indices(bevy::render::mesh::Indices::U32(vec![0, 0, 0]));
     let empty_mesh = meshes.add(placeholder);
-    // Explicit full-chunk bounding box so Bevy frustum culling never uses empty_mesh's (0,0,0) Aabb
+    // Explicit full-chunk bounding boxes so Bevy frustum culling never uses empty_mesh's (0,0,0) Aabb
     // after swapping shared GPU template Mesh3d handles!
-    let chunk_aabb = bevy::render::primitives::Aabb::from_min_max(
+    let fine_aabb = bevy::render::primitives::Aabb::from_min_max(
         Vec3::new(-30.0, -0.5, -6.0),
         Vec3::new(30.0, 17.5, 36.0),
     );
+    let macro_aabb = bevy::render::primitives::Aabb::from_min_max(
+        Vec3::new(-30.0, -0.5, -6.0),
+        Vec3::new(30.0, 68.0, 76.0),
+    );
     chunk_mgr.empty_mesh = Some(empty_mesh.clone());
     chunk_mgr.slots.clear();
-    for df in -CHUNK_RADIUS_Y..=CHUNK_RADIUS_Y {
-        for dg in -CHUNK_RADIUS_Z..=CHUNK_RADIUS_Z {
+
+    let mut spawn_grid_slot =
+        |is_macro: bool, df: i64, dg: i64, aabb: bevy::render::primitives::Aabb| {
             let mut matte_ent = Entity::PLACEHOLDER;
             let mut metal_ent = Entity::PLACEHOLDER;
             let mut books_ent = Entity::PLACEHOLDER;
             let mut bulbs_ent = Entity::PLACEHOLDER;
             let mut warm_ent = Entity::PLACEHOLDER;
             let root = commands
-                .spawn((
-                    Transform::default(),
-                    Visibility::Hidden,
-                    ChunkGridRoot,
-                ))
+                .spawn((Transform::default(), Visibility::Hidden, ChunkGridRoot))
                 .with_children(|parent| {
                     matte_ent = parent
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(matte.clone()),
-                            chunk_aabb,
+                            aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -749,7 +752,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(metal.clone()),
-                            chunk_aabb,
+                            aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -757,7 +760,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(books.clone()),
-                            chunk_aabb,
+                            aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -765,7 +768,7 @@ pub fn setup_world_scene(
                         .spawn((
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(overhead_bulbs.clone()),
-                            chunk_aabb,
+                            aabb,
                             ChunkSubMesh,
                         ))
                         .id();
@@ -774,13 +777,14 @@ pub fn setup_world_scene(
                             Mesh3d(empty_mesh.clone()),
                             MeshMaterial3d(warm_glow.clone()),
                             Visibility::Hidden,
-                            chunk_aabb,
+                            aabb,
                             ChunkSubMesh,
                         ))
                         .id();
                 })
                 .id();
             chunk_mgr.slots.push(ChunkGridSlot {
+                is_macro,
                 df,
                 dg,
                 root,
@@ -791,25 +795,47 @@ pub fn setup_world_scene(
                 warm_ent,
                 visual: SlotVisual::Hidden,
             });
+        };
+
+    // 1. Inner fine grid: 12x6 = 72 fine (4x4) chunks aligned exactly to the central 3x3 macro cells
+    for fine_f in -4..8_i64 {
+        for fine_g in -2..4_i64 {
+            spawn_grid_slot(false, fine_f, fine_g, fine_aabb);
         }
     }
 
-    // Pre-warm all 11 core interior GPU templates + bottom Lod2 immediately at startup
+    // 2. Outer macro grid: 16x8 super-chunks extending >= 400m in every direction (up, down, N, S)
+    //    Skip only invisible far-diagonal corners (> 405m from cell 0) to keep draw calls tiny!
+    for dmf in -MACRO_RADIUS_Y..=MACRO_RADIUS_Y {
+        for dmg in -MACRO_RADIUS_Z..=MACRO_RADIUS_Z {
+            if dmf.abs() <= 1 && dmg.abs() <= 1 {
+                continue;
+            }
+            let min_dy = (dmf.abs() - 1).max(0) as f32 * (MACRO_FLOORS as f32 * FLOOR_HEIGHT);
+            let min_dz = (dmg.abs() - 1).max(0) as f32 * (MACRO_GALLERIES as f32 * GALLERY_LENGTH);
+            if min_dy * min_dy + min_dz * min_dz > 405.0 * 405.0 {
+                continue;
+            }
+            spawn_grid_slot(true, dmf, dmg, macro_aabb);
+        }
+    }
+
+    // Pre-warm all 10 core interior Lod0/Lod1 GPU templates + MacroLod2 immediately at startup.
+    // On wasm32 (popped from back), put MacroLod2 last so the full 400m abyss renders first!
     let interior = ChunkBounds::default();
+    let bottom = ChunkBounds {
+        has_bottom: true,
+        ..default()
+    };
     let mut prewarm_keys = Vec::with_capacity(12);
-    prewarm_keys.push(TemplateKey::canonical(0, ChunkLod::Lod2, interior));
-    prewarm_keys.push(TemplateKey::canonical(
-        0,
-        ChunkLod::Lod2,
-        ChunkBounds {
-            has_bottom: true,
-            ..default()
-        },
-    ));
     for m in 0..5u8 {
-        prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod1, interior));
         prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod0, interior));
     }
+    for m in 0..5u8 {
+        prewarm_keys.push(TemplateKey::canonical(m, ChunkLod::Lod1, interior));
+    }
+    prewarm_keys.push(TemplateKey::canonical(0, ChunkLod::MacroLod2, bottom));
+    prewarm_keys.push(TemplateKey::canonical(0, ChunkLod::MacroLod2, interior));
     #[cfg(not(target_arch = "wasm32"))]
     {
         let pool = AsyncComputeTaskPool::get();
@@ -970,24 +996,45 @@ pub fn setup_world_scene(
             });
     }
 
+    let fog_backdrop_mat = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        unlit: true,
+        fog_enabled: true,
+        cull_mode: Some(bevy::render::render_resource::Face::Front),
+        ..default()
+    });
+    let fog_backdrop_mesh = meshes.add(Cuboid::new(1400.0, 1400.0, 1400.0));
+
     commands
         .spawn((
             Camera3d::default(),
             Projection::Perspective(PerspectiveProjection {
                 fov: 70.0_f32.to_radians(),
                 near: 0.08,
-                far: 620.0,
+                far: 1500.0,
                 ..default()
             }),
             DistanceFog {
                 color: Color::srgb(0.85, 0.80, 0.72),
-                falloff: FogFalloff::Exponential { density: 0.0038 },
+                falloff: FogFalloff::Linear {
+                    start: 70.0,
+                    end: 345.0,
+                },
                 ..default()
             },
             Transform::from_xyz(-16.2, EYE_HEIGHT, 1.8),
             PlayerCamera,
         ))
         .with_children(|parent| {
+            // Unlit fog-backdrop cube parented to camera (inner faces at 700m > fog end) so the
+            // empty abyss passes through the exact same PBR fog + TonyMcMapface tonemapping pass
+            // as distant chunks — eliminating the untonemapped ClearColor vs tonemapped fog seam!
+            parent.spawn((
+                Mesh3d(fog_backdrop_mesh),
+                MeshMaterial3d(fog_backdrop_mat),
+                bevy::render::view::NoFrustumCulling,
+            ));
+
             // Soft night-only proximity light with large radius to prevent close-wall blowout
             parent.spawn((
                 PointLight {
@@ -1343,8 +1390,11 @@ pub fn stream_chunks_system(
 
     let center_cf = player.floor.chunk_low64();
     let center_cg = player.gallery.chunk_low64();
-    let in_chunk_f = player.floor.in_chunk_offset() as i64;
     let in_chunk_g = player.gallery.in_chunk_offset() as i64;
+    let in_macro_f = (player.floor.low64() & 15) as i64; // 0..15 (aligned to MACRO_FLOORS = 16)
+    let in_macro_g = (player.gallery.low64() & 7) as i64; // 0..7  (aligned to MACRO_GALLERIES = 8)
+    let in_macro_cf = in_macro_f / CHUNK_FLOORS; // 0..3
+    let in_macro_cg = in_macro_g / CHUNK_GALLERIES; // 0..1
     let center_chunk_gal_mod5 =
         ((player.gallery.mod5() as i64 - in_chunk_g).rem_euclid(5)) as u8;
 
@@ -1415,24 +1465,31 @@ pub fn stream_chunks_system(
     let gal_dist_max = player.gallery.dist_from_max();
     let cur_rev = chunk_mgr.custom_revision;
 
-    // 3. Update all 169 fixed grid slots in-place (zero spawns/despawns, zero builds during dives!)
+    // 3. Update all fixed fine + macro grid slots in-place (zero spawns/despawns, zero builds during dives!)
     let mut new_template_tasks: Vec<TemplateKey> = Vec::new();
     let mut new_custom_tasks: Vec<((u64, u64), u8, ChunkBounds, Vec<LocalExaminedBook>)> =
         Vec::new();
 
     for i in 0..chunk_mgr.slots.len() {
+        let is_macro = chunk_mgr.slots[i].is_macro;
         let df = chunk_mgr.slots[i].df;
         let dg = chunk_mgr.slots[i].dg;
         let root_ent = chunk_mgr.slots[i].root;
 
-        let rel_f_start = df * CHUNK_FLOORS - in_chunk_f;
-        let rel_f_end = rel_f_start + CHUNK_FLOORS - 1;
+        let (rel_f_start, rel_f_end, rel_g_start, rel_g_end) = if is_macro {
+            let fs = df * MACRO_FLOORS - in_macro_f;
+            let gs = dg * MACRO_GALLERIES - in_macro_g;
+            (fs, fs + MACRO_FLOORS - 1, gs, gs + MACRO_GALLERIES - 1)
+        } else {
+            let fs = df * CHUNK_FLOORS - in_macro_f;
+            let gs = dg * CHUNK_GALLERIES - in_macro_g;
+            (fs, fs + CHUNK_FLOORS - 1, gs, gs + CHUNK_GALLERIES - 1)
+        };
+
         let out_y = (rel_f_start < 0
             && floor_dist_min.is_some_and(|d| rel_f_start.unsigned_abs() > d))
             || (rel_f_end > 0 && floor_dist_max.is_some_and(|d| (rel_f_end as u64) > d));
 
-        let rel_g_start = dg * CHUNK_GALLERIES - in_chunk_g;
-        let rel_g_end = rel_g_start + CHUNK_GALLERIES - 1;
         let out_z = (rel_g_start < 0
             && gal_dist_min.is_some_and(|d| rel_g_start.unsigned_abs() > d))
             || (rel_g_end > 0 && gal_dist_max.is_some_and(|d| (rel_g_end as u64) > d));
@@ -1459,15 +1516,24 @@ pub fn stream_chunks_system(
         let has_south_end =
             gal_dist_max.is_some_and(|d| rel_g_end >= 0 && (rel_g_end as u64) == d);
 
-        let lod = if (df == 0 && dg.abs() <= 1) || (df.abs() == 1 && dg == 0) {
+        let rel_cf = df - in_macro_cf;
+        let rel_cg = dg - in_macro_cg;
+
+        let lod = if is_macro {
+            ChunkLod::MacroLod2
+        } else if (rel_cf == 0 && rel_cg.abs() <= 1) || (rel_cf.abs() == 1 && rel_cg == 0) {
             ChunkLod::Lod0
-        } else if df.abs() <= 2 && dg.abs() <= 2 {
-            ChunkLod::Lod1
         } else {
-            ChunkLod::Lod2
+            // Render all remaining inner 72 fine slots at Lod1 (full balusters + bookcase frames
+            // >= 67m vertically and >= 80m horizontally, where 5cm balusters are sub-pixel!)
+            ChunkLod::Lod1
         };
 
-        let gal_mod5 = ((center_chunk_gal_mod5 as i64 + dg * CHUNK_GALLERIES).rem_euclid(5)) as u8;
+        let gal_mod5 = if is_macro {
+            0
+        } else {
+            ((center_chunk_gal_mod5 as i64 + rel_cg * CHUNK_GALLERIES).rem_euclid(5)) as u8
+        };
         let bounds = ChunkBounds {
             has_bottom,
             has_top,
@@ -1479,8 +1545,8 @@ pub fn stream_chunks_system(
         // Check if this nearby Lod0 chunk has examined or missing books needing a custom mesh
         let mut handled_custom = false;
         if lod == ChunkLod::Lod0 {
-            let cf = center_cf.wrapping_add(df as u64);
-            let cg = center_cg.wrapping_add(dg as u64);
+            let cf = center_cf.wrapping_add(rel_cf as u64);
+            let cg = center_cg.wrapping_add(rel_cg as u64);
             let local_examined = daily_examined.snapshot_for_chunk(
                 cf,
                 cg,
@@ -1742,12 +1808,14 @@ pub fn day_night_and_time_system(
 
     if let Ok((mut fog, _)) = cam_q.get_single_mut() {
         fog.color = bg_color;
-        let density = if *mode.get() == GameMode::Ascension {
-            0.0025
+        let (start, end) = if *mode.get() == GameMode::Ascension {
+            (100.0, 365.0)
         } else {
-            0.022 - d * 0.0182
+            // Hard-clamped Linear fog reaches exact 1.000 opacity at 345m (>55m inside the 400m+
+            // chunk edge), matching the tonemapped fog-backdrop cube bit-for-bit with zero pop-in!
+            (10.0 + d * 60.0, 95.0 + d * 250.0)
         };
-        fog.falloff = FogFalloff::Exponential { density };
+        fog.falloff = FogFalloff::Linear { start, end };
     }
 
     ambient.color = Color::srgb(0.14 + d * 0.86, 0.17 + d * 0.80, 0.24 + d * 0.67);

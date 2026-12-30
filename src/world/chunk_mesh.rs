@@ -10,11 +10,13 @@ use bevy::render::render_asset::RenderAssetUsages;
 pub const CHUNK_FLOORS: i64 = 4;
 pub const CHUNK_GALLERIES: i64 = 4;
 
-/// Expansive render distance powered by 3-tier LODs:
-/// - 13 chunks along Z = 52 galleries = 520 meters of endless corridors
-/// - 13 chunks along Y = 52 floors (26 above, 26 below) = 218 meters of vertical abyss
-pub const CHUNK_RADIUS_Z: i64 = 6;
-pub const CHUNK_RADIUS_Y: i64 = 6;
+/// Coarse outer super-chunks (16 floors x 8 galleries = 67.2m x 80m each) aligned to the inner
+/// fine grid, giving >= 400m render distance in every vertical and horizontal direction so
+/// chunks dissolve completely into ExponentialSquared fog before the grid edge (zero pop-in!).
+pub const MACRO_FLOORS: i64 = CHUNK_FLOORS * 4; // 16 floors = 67.2m
+pub const MACRO_GALLERIES: i64 = CHUNK_GALLERIES * 2; // 8 galleries = 80.0m
+pub const MACRO_RADIUS_Y: i64 = 6; // 13 macro chunks = 208 floors = 873.6m vertical span
+pub const MACRO_RADIUS_Z: i64 = 5; // 11 macro chunks = 88 galleries = 880.0m corridor span
 
 pub const UNIFORM_BOOK_COLOR: [f32; 3] = [0.30, 0.14, 0.11];
 const UNIFORM_BOOK_LOD_COLOR: [f32; 3] = [0.27, 0.125, 0.098];
@@ -23,7 +25,7 @@ const UNIFORM_BOOK_LOD_COLOR: [f32; 3] = [0.27, 0.125, 0.098];
 pub enum ChunkLod {
     Lod0,
     Lod1,
-    Lod2,
+    MacroLod2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -253,7 +255,7 @@ pub fn build_chunk_data(
             local_examined,
         ),
         ChunkLod::Lod1 => build_lod0_or_lod1(gallery_base_mod5, ChunkLod::Lod1, bounds, &[]),
-        ChunkLod::Lod2 => build_lod2(bounds),
+        ChunkLod::MacroLod2 => build_lod2_sized(MACRO_FLOORS, MACRO_GALLERIES, bounds),
     }
 }
 
@@ -297,21 +299,21 @@ fn push_end_wall(matte: &mut MeshAccum, y_base: f32, z_wall_center: f32, inward_
     );
 }
 
-fn build_lod2(bounds: ChunkBounds) -> BuiltChunkData {
-    let mut matte = MeshAccum::with_capacity(112);
-    let mut metal = MeshAccum::with_capacity(32);
-    let mut books = MeshAccum::with_capacity(32);
-    let mut bulbs = MeshAccum::with_capacity(32);
+fn build_lod2_sized(floors: i64, galleries: i64, bounds: ChunkBounds) -> BuiltChunkData {
+    let mut matte = MeshAccum::with_capacity((floors as usize) * 14 + 8);
+    let mut metal = MeshAccum::with_capacity((floors as usize) * ((galleries as usize) * 2 + 4) + 4);
+    let mut books = MeshAccum::with_capacity((floors as usize) * 2 + 4);
+    let mut bulbs = MeshAccum::with_capacity((floors as usize) * (galleries as usize) * 2);
     let warm_glow = MeshAccum::with_capacity(0);
 
-    let span_z = CHUNK_GALLERIES as f32 * GALLERY_LENGTH;
-    let z_mid = (CHUNK_GALLERIES as f32 - 1.0) * 0.5 * GALLERY_LENGTH;
+    let span_z = galleries as f32 * GALLERY_LENGTH;
+    let z_mid = (galleries as f32 - 1.0) * 0.5 * GALLERY_LENGTH;
     let full_w = (WALL_OFFSET + 0.24) * 2.0;
 
-    for lf in 0..CHUNK_FLOORS {
+    for lf in 0..floors {
         let y_base = lf as f32 * FLOOR_HEIGHT;
         let is_bottom_floor = bounds.has_bottom && lf == 0;
-        let is_top_floor = bounds.has_top && lf == CHUNK_FLOORS - 1;
+        let is_top_floor = bounds.has_top && lf == floors - 1;
 
         if is_bottom_floor {
             matte.push_box(
@@ -331,7 +333,7 @@ fn build_lod2(bounds: ChunkBounds) -> BuiltChunkData {
             push_end_wall(&mut matte, y_base, -GALLERY_LENGTH * 0.5 - 0.18, 1.0);
         }
         if bounds.has_south_end {
-            let south_z = (CHUNK_GALLERIES as f32 - 1.0) * GALLERY_LENGTH + GALLERY_LENGTH * 0.5 + 0.18;
+            let south_z = (galleries as f32 - 1.0) * GALLERY_LENGTH + GALLERY_LENGTH * 0.5 + 0.18;
             push_end_wall(&mut matte, y_base, south_z, -1.0);
         }
 
@@ -366,17 +368,29 @@ fn build_lod2(bounds: ChunkBounds) -> BuiltChunkData {
                 UNIFORM_BOOK_LOD_COLOR,
             );
             if !is_bottom_floor {
+                let rail_x = ws * (CHASM_HALF_WIDTH + 0.08);
                 metal.push_box(
-                    Vec3::new(ws * (CHASM_HALF_WIDTH + 0.08), y_base + 1.05, z_mid),
-                    Vec3::new(0.08, 0.10, span_z),
+                    Vec3::new(rail_x, y_base + 1.05, z_mid),
+                    Vec3::new(0.08, 0.08, span_z),
+                    COL_IRON,
+                );
+                metal.push_box(
+                    Vec3::new(rail_x, y_base + 0.55, z_mid),
+                    Vec3::new(0.05, 0.05, span_z),
                     COL_IRON,
                 );
             }
-            for lg in [0, 2] {
-                let zc = lg as f32 * GALLERY_LENGTH + GALLERY_LENGTH * 0.5;
+            for lg in 0..galleries {
+                let z_center = lg as f32 * GALLERY_LENGTH;
+                let seam_z = z_center - GALLERY_LENGTH * 0.5;
+                metal.push_box(
+                    Vec3::new(ws * (CHASM_HALF_WIDTH + 0.1), y_base + CLEAR_HEIGHT * 0.5, seam_z),
+                    Vec3::new(0.16, CLEAR_HEIGHT, 0.16),
+                    COL_IRON,
+                );
                 bulbs.push_box(
-                    Vec3::new(ws * (CHASM_HALF_WIDTH + 2.5), y_base + CLEAR_HEIGHT - 0.07, zc),
-                    Vec3::new(0.32, 0.1, 3.2),
+                    Vec3::new(ws * (CHASM_HALF_WIDTH + 2.5), y_base + CLEAR_HEIGHT - 0.07, z_center),
+                    Vec3::new(0.32, 0.1, 1.8),
                     COL_BULB,
                 );
             }
@@ -400,7 +414,7 @@ fn build_lod0_or_lod1(
 ) -> BuiltChunkData {
     let is_lod0 = lod == ChunkLod::Lod0;
     let mut matte = MeshAccum::with_capacity(if is_lod0 { 1650 } else { 750 });
-    let mut metal = MeshAccum::with_capacity(if is_lod0 { 500 } else { 120 });
+    let mut metal = MeshAccum::with_capacity(500);
     let mut books = MeshAccum::with_capacity(if is_lod0 { 14000 } else { 700 });
     let mut bulbs = MeshAccum::with_capacity(64);
     let mut warm_glow = MeshAccum::with_capacity(16);
@@ -499,15 +513,14 @@ fn build_lod0_or_lod1(
                         Vec3::new(0.05, 0.05, GALLERY_LENGTH),
                         COL_IRON,
                     );
-                    if is_lod0 {
-                        for b in 0..10 {
-                            let bz = z_center - 4.5 + b as f32;
-                            metal.push_box(
-                                Vec3::new(rail_x, y_base + 0.525, bz),
-                                Vec3::new(0.05, 1.05, 0.05),
-                                COL_IRON,
-                            );
-                        }
+                    // Include railing balusters in both Lod0 and Lod1 so barriers never pop in nearby while falling
+                    for b in 0..10 {
+                        let bz = z_center - 4.5 + b as f32;
+                        metal.push_box(
+                            Vec3::new(rail_x, y_base + 0.525, bz),
+                            Vec3::new(0.05, 1.05, 0.05),
+                            COL_IRON,
+                        );
                     }
                 }
 
